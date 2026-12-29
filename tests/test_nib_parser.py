@@ -9,7 +9,6 @@ from parser.nib_parser import (
     NIBData,
     build_caption,
     build_data_text,
-    caption_for_page,
     normalize_text,
     parse_nib_pages,
     parse_nib_text,
@@ -76,6 +75,21 @@ class ParseStackedLayoutTest(unittest.TestCase):
         )
         self.assertEqual(data.nomor_telepon, "+62 812 3456 7890")
         self.assertEqual(data.email, "kontak@sumbermakmur.co.id")
+        self.assertEqual(data.nib, "1234567890123")
+
+    def test_page_footer_is_not_part_of_value(self):
+        raw = (
+            "Nama Pelaku Usaha\n"
+            "PT SUMBER MAKMUR\n"
+            "Halaman 1 dari 3\n"
+            "Alamat Kantor\n"
+            "Jl. Merdeka No. 5, Jakarta Pusat\n"
+            "Halaman 2 dari 3\n"
+            "NOMOR INDUK BERUSAHA (NIB) : 1234567890123\n"
+        )
+        data = parse_nib_text(raw)
+        self.assertEqual(data.nama_perusahaan, "PT SUMBER MAKMUR")
+        self.assertEqual(data.alamat_kantor, "Jl. Merdeka No. 5, Jakarta Pusat")
         self.assertEqual(data.nib, "1234567890123")
 
 
@@ -186,10 +200,6 @@ class CaptionTest(unittest.TestCase):
     def test_short_caption_is_not_truncated(self):
         caption = build_caption(self.DATA)
         self.assertNotIn("...", caption)
-
-    def test_page_caption(self):
-        self.assertEqual(caption_for_page(2, "1234567890123"), "Halaman 2 - NIB 1234567890123")
-        self.assertEqual(caption_for_page(3, EMPTY), "Halaman 3 - NIB -")
 
     def test_data_text(self):
         text = build_data_text(self.DATA)

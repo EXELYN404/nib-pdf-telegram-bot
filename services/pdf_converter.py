@@ -108,7 +108,7 @@ def render_pdf_to_jpegs(
     out_dir: Path,
     dpi: int = 300,
     quality: int = 100,
-    max_pages: int = 10,
+    max_pages: int = 1,
 ) -> tuple[list[Path], str]:
     """Render halaman PDF menjadi JPEG. Kembalikan (paths, engine)."""
     if not is_pdf_file(pdf_path):
@@ -172,7 +172,7 @@ def _text_with_fitz(pdf_path: Path, max_pages: int) -> str:
     return "\n".join(parts)
 
 
-def extract_pdf_text(pdf_path: Path, max_pages: int = 10) -> str:
+def extract_pdf_text(pdf_path: Path, max_pages: int = 3) -> str:
     """Ambil teks mentah PDF dengan rantai fallback lokal."""
     for name, extractor in (
         ("pypdf", _text_with_pypdf),
@@ -212,7 +212,8 @@ def convert_pdf(
     work_dir: Path,
     dpi: int = 300,
     quality: int = 100,
-    max_pages: int = 10,
+    max_pages: int = 1,
+    text_pages: int = 3,
     source_name: str = "dokumen.pdf",
 ) -> ConvertedDocument:
     """Render + ekstrak teks + parse satu PDF NIB."""
@@ -220,7 +221,7 @@ def convert_pdf(
     if not pages:
         raise ConversionError("Tidak ada halaman yang bisa dirender dari PDF ini.")
 
-    text = extract_pdf_text(pdf_path, max_pages)
+    text = extract_pdf_text(pdf_path, text_pages)
     data = parse_nib_text(text)
     page_count = count_pdf_pages(pdf_path) or len(pages)
 

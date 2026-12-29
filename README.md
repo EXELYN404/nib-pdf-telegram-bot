@@ -16,8 +16,8 @@ NOMOR INDUK BERUSAHA (NIB) 1234567890123
 
 ## Fitur
 
-- **Konversi lokal 300 DPI** memakai `pdf2image` + `poppler` (ringan di Termux),
-  otomatis fallback ke `PyMuPDF` (`fitz`) bila poppler tidak ada.
+- **Hanya halaman 1** yang dirender menjadi JPEG 300 DPI, memakai `pdf2image` +
+  `poppler` (ringan di Termux) dengan fallback otomatis ke `PyMuPDF` (`fitz`).
 - **Ekstraksi teks deterministik** dengan `pypdf` (fallback `pdfplumber`/`fitz`),
   lalu diurai oleh parser regex khusus layout NIB OSS — tanpa AI.
 - **Caption lima field**: Nama Perusahaan, Alamat Kantor, Nomor Telepon, Email,
@@ -48,7 +48,7 @@ nib-pdf-telegram-bot/
 │   └── nib_parser.py       # parser regex + penyusun caption
 ├── services/
 │   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
-├── tests/                  # 41 uji: parser, pipeline PDF, alur bot (fake API)
+├── tests/                  # 43 uji: parser, pipeline PDF, alur bot (fake API)
 ├── start.sh                # wake-lock, bersihkan temp, auto-restart
 ├── requirements.txt
 ├── .env.example
@@ -141,8 +141,9 @@ python bot.py
    - **🖼️ Unduh JPEG Asli (HD)** — file JPEG 300 DPI dikirim sebagai *document*
      (tanpa kompresi Telegram).
    - **🏠 Menu Utama** — kembali ke dashboard.
-5. PDF lebih dari satu halaman: halaman 1 memakai caption NIB lengkap, halaman
-   berikutnya memakai caption `Halaman n - NIB xxxxxxxxxxxxx`.
+5. **Hanya halaman 1** yang dikonversi. PDF multi-halaman tetap dibaca teksnya
+   (hingga 3 halaman) agar data NIB tidak hilang, lalu bot memberi catatan
+   `Hanya halaman 1 dari N yang dikonversi`.
 
 File non-PDF langsung mendapat peringatan ramah + tombol **🏠 Menu Utama**.
 File di atas 20 MB (batas unduh Bot API) juga ditolak dengan pesan jelas.
@@ -177,6 +178,8 @@ Detail lain:
 - `Kode Pos` dianggap bagian dari alamat, bukan field terpisah.
 - Baris alamat digabung menjadi satu paragraf dengan koma yang rapi.
 - NIB dicari 13 digit; bila PDF menulis `1234 5678 9012 3`, spasi dihapus.
+- Footer halaman seperti `Halaman 1 dari 3` atau `Dokumen ini dicetak ...`
+  diabaikan, jadi tidak ikut masuk ke nama perusahaan atau alamat.
 - Jika caption melebihi 1.000 karakter, hanya **Alamat Kantor** yang dipotong
   dengan `...` sampai total aman (batas keras Telegram 1.024 karakter).
 
@@ -193,7 +196,8 @@ Semua di `config.py`:
 | `RATE_WINDOW_SECONDS` | `60` | Panjang jendela rate-limit |
 | `RENDER_DPI` | `300` | DPI render JPEG |
 | `JPEG_QUALITY` | `100` | Kualitas JPEG |
-| `MAX_PAGES` | `10` | Batas halaman per PDF (hemat RAM) |
+| `PAGES_TO_RENDER` | `1` | Jumlah halaman yang dirender (hanya halaman pertama) |
+| `TEXT_PAGES` | `3` | Halaman yang dibaca untuk mengekstrak data NIB |
 | `MAX_PDF_BYTES` | `20 MB` | Batas unduh Bot API |
 | `CAPTION_SOFT_LIMIT` | `1000` | Ambang pemotongan alamat |
 | `TEMP_TTL_SECONDS` | `900` | Umur file sementara (15 menit) |
@@ -213,7 +217,7 @@ menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
 | Bot diam saja | Token salah/kosong. Cek `config.py`/`.env`, pastikan tidak ada spasi |
 | `Unauthorized` | Token sudah di-revoke BotFather; buat token baru |
 | PDF hasilnya kosong | PDF hasil scan (gambar) tidak punya teks; caption akan berisi `-` |
-| RAM penuh | Turunkan `MAX_PAGES`, biarkan `MAX_CONCURRENT_JOBS=2`, cek `temp/` |
+| RAM penuh | Biarkan `MAX_CONCURRENT_JOBS=2` dan `PAGES_TO_RENDER=1`, cek `temp/` |
 | Bot mati saat layar mati | Jalankan lewat `./start.sh`; izinkan Termux di pengaturan baterai |
 | `File terlalu besar` | Bot API membatasi unduhan 20 MB; kompres PDF dulu |
 | `psutil ... platform android is not supported` | Normal di Termux; `psutil` dilewati otomatis. Status RAM memakai `/proc`. Opsional: `pkg install python-psutil` |
@@ -225,12 +229,14 @@ menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
 python -m unittest discover -s tests -t .
 ```
 
-41 uji tanpa jaringan:
+43 uji tanpa jaringan:
 
 - `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
   variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.
 - `tests/test_pdf_pipeline.py` — PDF asli dibuat dengan PyMuPDF, dirender,
-  dicek ukuran 2480 px (A4 @ 300 DPI) dan DPI 300, lalu diurai.
+  dicek ukuran 2480 px (A4 @ 300 DPI) dan DPI 300, lalu diurai; PDF 3 halaman
+  terbukti hanya menghasilkan satu gambar, sementara teks tetap terbaca dari
+  halaman berikutnya.
 - `tests/test_bot_flow.py` — server Bot API **tiruan** lokal: `/start`, menu,
   status, kirim PDF, caption + 3 tombol, hapus status, salin teks, unduh HD,
   menu dari pesan foto, file non-PDF, token kedaluwarsa.

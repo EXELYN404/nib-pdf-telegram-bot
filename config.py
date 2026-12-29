@@ -37,7 +37,8 @@ PER_USER_FILES_PER_WINDOW = 8    # maksimal file PDF per user per jendela
 # ---------------------------------------------------------------------------
 RENDER_DPI = 300
 JPEG_QUALITY = 100
-MAX_PAGES = 10                   # batas halaman per PDF (RAM Termux)
+PAGES_TO_RENDER = 1              # hanya halaman pertama yang dikonversi
+TEXT_PAGES = 3                   # halaman yang dibaca untuk data NIB
 MAX_PDF_BYTES = 20 * 1024 * 1024  # batas unduh file Bot API
 
 # ---------------------------------------------------------------------------

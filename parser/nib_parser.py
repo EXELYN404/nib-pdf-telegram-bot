@@ -41,6 +41,11 @@ _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _PHONE_RE = re.compile(r"(?:\+?62|0)[\d\s().\-]{5,}")
 _NIB_13_RE = re.compile(r"(?<!\d)\d{13}(?!\d)")
 _NIB_GROUPED_RE = re.compile(r"(?<!\d)(?:\d[\s\-]?){12,14}\d(?!\d)")
+# Footer halaman yang sering ikut terbaca setelah nilai field.
+_FURNITURE_RE = re.compile(
+    r"^(?:halaman\b|dokumen\s+ini\b|dicetak\b|sistem\s+oss\b|www\.)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -101,6 +106,15 @@ def _join_lines(chunk: str) -> str:
     return text.strip(" ,")
 
 
+def _cut_furniture(chunk: str) -> str:
+    """Potong footer halaman (mis. "Halaman 1 dari 3") agar tidak masuk field."""
+    lines = chunk.split("\n")
+    for index, line in enumerate(lines):
+        if _FURNITURE_RE.match(line.strip()):
+            return "\n".join(lines[:index])
+    return chunk
+
+
 def _collect_chunks(text: str) -> dict[str, list[str]]:
     spans = _label_spans(text)
     values: dict[str, list[str]] = {}
@@ -109,7 +123,7 @@ def _collect_chunks(text: str) -> dict[str, list[str]]:
         # "Kode Pos" adalah bagian alamat, bukan field terpisah.
         if key == "alamat" and index + 1 < len(spans) and spans[index + 1][2] == "kode_pos":
             stop = spans[index + 2][0] if index + 2 < len(spans) else len(text)
-        values.setdefault(key, []).append(text[end:stop])
+        values.setdefault(key, []).append(_cut_furniture(text[end:stop]))
     return values
 
 
@@ -206,11 +220,6 @@ def build_caption(
         alamat = alamat[:budget].rstrip(" ,;.") + "..."
     caption = _caption_lines(data, alamat)
     return caption[:hard_limit]
-
-
-def caption_for_page(page_number: int, nib: str) -> str:
-    """Caption halaman lanjutan (halaman 2 dan seterusnya)."""
-    return f"Halaman {page_number} - NIB {nib or EMPTY}"
 
 
 def build_data_text(data: NIBData) -> str:

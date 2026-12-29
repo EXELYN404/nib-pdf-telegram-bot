@@ -38,7 +38,6 @@ from parser.nib_parser import (
     NIBData,
     build_caption,
     build_data_text,
-    caption_for_page,
 )
 from services.pdf_converter import (
     ConversionError,
@@ -404,13 +403,10 @@ async def send_results(
     )
 
     await send_page(bot, chat_id, result.pages[0], caption, kb.result_kb(token))
-    for number, page in enumerate(result.pages[1:], start=2):
-        await send_page(bot, chat_id, page, caption_for_page(number, data.nib))
-    if result.page_count > len(result.pages):
+    if result.page_count > 1:
         await bot.send_message(
             chat_id,
-            f"ℹ️ PDF memiliki {result.page_count} halaman; "
-            f"{len(result.pages)} halaman pertama diproses agar RAM aman.",
+            f"ℹ️ Hanya halaman 1 dari {result.page_count} yang dikonversi.",
         )
 
 
@@ -513,10 +509,11 @@ async def process_document(
         convert_pdf,
         pdf_path,
         job_dir,
-        config.RENDER_DPI,
-        config.JPEG_QUALITY,
-        config.MAX_PAGES,
-        file_name,
+        dpi=config.RENDER_DPI,
+        quality=config.JPEG_QUALITY,
+        max_pages=config.PAGES_TO_RENDER,
+        text_pages=config.TEXT_PAGES,
+        source_name=file_name,
     )
     await send_results(bot, message.chat.id, message.from_user.id, result)
     STATS.conversions += 1

@@ -55,9 +55,8 @@ BOT_INFO = {
 }
 
 
-def make_pdf_bytes() -> bytes:
+def make_pdf_bytes(pages: int = 1) -> bytes:
     document = fitz.open()
-    page = document.new_page(width=595, height=842)
     lines = [
         "NOMOR INDUK BERUSAHA (NIB) : 1234567890123",
         "Nama Pelaku Usaha : PT BOT UJI",
@@ -65,10 +64,12 @@ def make_pdf_bytes() -> bytes:
         "No. Telepon : 021-1112223",
         "Email : bot@uji.co.id",
     ]
-    y = 72
-    for line in lines:
-        page.insert_text((72, y), line, fontsize=11)
-        y += 18
+    for _ in range(pages):
+        page = document.new_page(width=595, height=842)
+        y = 72
+        for line in lines:
+            page.insert_text((72, y), line, fontsize=11)
+            y += 18
     data = document.tobytes()
     document.close()
     return data
@@ -408,6 +409,26 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         warn = self.fake.last("sendMessage")
         self.assertIn("bukan PDF", warn["text"])
         self.assertIn("Menu Utama", json.loads(warn["reply_markup"])["inline_keyboard"][0][0]["text"])
+
+    async def test_multipage_pdf_sends_first_page_only(self) -> None:
+        self.fake.pdf_bytes = make_pdf_bytes(pages=3)
+        document = {
+            "file_id": "doc-file",
+            "file_unique_id": "doc-unique",
+            "file_name": "nib-3-halaman.pdf",
+            "mime_type": "application/pdf",
+            "file_size": len(self.fake.pdf_bytes),
+        }
+        await self.feed(self.message_update(self.user_message(7, document=document)))
+
+        photos = self.fake.calls("sendPhoto")
+        self.assertEqual(len(photos), 1, "hanya halaman 1 yang boleh dikirim")
+        self.assertEqual(
+            photos[0]["caption"].splitlines()[-1],
+            "NOMOR INDUK BERUSAHA (NIB) 1234567890123",
+        )
+        note = self.fake.last("sendMessage")
+        self.assertIn("Hanya halaman 1 dari 3", note["text"])
 
     async def test_expired_token_callback(self) -> None:
         await self.feed(self.callback_update("copy:tidakada"))

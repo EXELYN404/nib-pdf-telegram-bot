@@ -79,7 +79,7 @@ class PdfPipelineTest(unittest.TestCase):
             root = Path(tmp)
             pdf = root / "nib.pdf"
             make_pdf(pdf, NIB_LINES)
-            result = convert_pdf(pdf, root / "out", dpi=300, quality=100, max_pages=10)
+            result = convert_pdf(pdf, root / "out", dpi=300, quality=100)
 
             self.assertEqual(len(result.pages), 1)
             self.assertIn(result.engine, {"poppler", "pymupdf"})
@@ -101,14 +101,33 @@ class PdfPipelineTest(unittest.TestCase):
             self.assertEqual(data.email, "pdf@nyata.co.id")
             self.assertEqual(data.nib, "1234567890123")
 
-    def test_multi_page_pdf(self):
+    def test_multi_page_pdf_renders_first_page_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pdf = root / "nib2.pdf"
-            make_pdf(pdf, NIB_LINES, pages=2)
-            result = convert_pdf(pdf, root / "out", dpi=150, max_pages=10)
-            self.assertEqual(len(result.pages), 2)
-            self.assertEqual(result.page_count, 2)
+            make_pdf(pdf, NIB_LINES, pages=3)
+            result = convert_pdf(pdf, root / "out", dpi=150)
+            self.assertEqual(len(result.pages), 1)
+            self.assertEqual(result.page_count, 3)
+            self.assertEqual(result.data.nib, "1234567890123")
+
+    def test_text_is_read_from_later_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdf = root / "nib3.pdf"
+            document = fitz.open()
+            document.new_page(width=595, height=842)  # halaman 1 kosong
+            page = document.new_page(width=595, height=842)
+            y = 72
+            for line in NIB_LINES:
+                page.insert_text((72, y), line, fontsize=11)
+                y += 18
+            document.save(str(pdf))
+            document.close()
+            result = convert_pdf(pdf, root / "out", dpi=150)
+            self.assertEqual(len(result.pages), 1)
+            self.assertEqual(result.data.nama_perusahaan, "PT PDF NYATA")
+            self.assertEqual(result.data.nib, "1234567890123")
 
     def test_text_extraction(self):
         with tempfile.TemporaryDirectory() as tmp:
