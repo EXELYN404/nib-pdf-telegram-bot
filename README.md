@@ -38,6 +38,10 @@ NOMOR INDUK BERUSAHA (NIB) 1234567890123
   NIB, Sertifikat Standar, Izin, PB-UMKU, SIUP) lalu hanya menuntut penanda yang
   relevan. Skor 0–100 + verdict. Semua deterministik: tanpa AI, tanpa model,
   tanpa API.
+- **Foto juga diterima**: kirim foto NIB (atau gambar sebagai Dokumen) di mode
+  cek keaslian. Bot memeriksa metadata EXIF, aplikasi penyunting, rasio A4,
+  resolusi, dan indikator kompresi (ELA). Tanpa OCR, jadi angka NIB tidak
+  dibaca dari foto.
 - **UI 100% tombol**: menu utama, panduan, status server real-time (antrean, RAM,
   uptime, mesin render), serta tombol **Salin Teks Data**, **Unduh JPEG Asli (HD)**,
   dan **Menu Utama** di setiap hasil.
@@ -63,7 +67,7 @@ nib-pdf-telegram-bot/
 │   ├── authenticity.py     # aturan cek keaslian dokumen NIB (tanpa AI)
 │   ├── duplicates.py       # hash SHA-256 + pelacak PDF duplikat
 │   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
-├── tests/                  # 82 uji: parser, pipeline PDF, alur bot (fake API)
+├── tests/                  # 94 uji: parser, pipeline PDF, alur bot (fake API)
 ├── start.sh                # wake-lock, bersihkan temp, auto-restart
 ├── requirements.txt
 ├── .env.example
@@ -163,9 +167,12 @@ python bot.py
    dikonversi. Bot mengirim peringatan + tombol **✅ Lanjut Konversi** dan
    **❌ Batal**; tombol berlaku 10 menit.
 7. **Cek keaslian NIB**: tekan **🔎 Cek Keaslian NIB** → **📄 Kirim PDF untuk
-   Dicek** → kirim satu PDF. Bot membalas laporan skor + checklist, tanpa
-   merender JPEG. Tombol di laporan: **📋 Salin Laporan**,
+   Dicek** → kirim satu PDF **atau foto** NIB. Bot membalas laporan skor +
+   checklist, tanpa merender JPEG. Tombol di laporan PDF: **📋 Salin Laporan**,
    **📄 Konversi PDF Ini ke JPEG**, **🌐 Cek Resmi di OSS**, **🏠 Menu Utama**.
+   Tombol di laporan foto: **📋 Salin Laporan**, **📄 Kirim PDF Asli (Cek Data)**,
+   **🌐 Cek Resmi di OSS**, **🏠 Menu Utama**.
+   Foto di luar mode ini hanya dapat petunjuk, karena konversi butuh PDF.
 
 File non-PDF langsung mendapat peringatan ramah + tombol **🏠 Menu Utama**.
 File di atas 20 MB (batas unduh Bot API) juga ditolak dengan pesan jelas.
@@ -180,7 +187,8 @@ File di atas 20 MB (batas unduh Bot API) juga ditolak dengan pesan jelas.
 | Hasil konversi | `📋 Salin Teks Data`, `🖼️ Unduh JPEG Asli (HD)`, `🏠 Menu Utama` |
 | Peringatan duplikat | `✅ Lanjut Konversi`, `❌ Batal` |
 | Cek keaslian | `📄 Kirim PDF untuk Dicek`, `🔙 Kembali` |
-| Laporan keaslian | `📋 Salin Laporan`, `📄 Konversi PDF Ini ke JPEG`, `🌐 Cek Resmi di OSS`, `🏠 Menu Utama` |
+| Laporan keaslian PDF | `📋 Salin Laporan`, `📄 Konversi PDF Ini ke JPEG`, `🌐 Cek Resmi di OSS`, `🏠 Menu Utama` |
+| Laporan keaslian foto | `📋 Salin Laporan`, `📄 Kirim PDF Asli (Cek Data)`, `🌐 Cek Resmi di OSS`, `🏠 Menu Utama` |
 | Pesan data | `🗑️ Tutup` |
 
 Semua navigasi memakai `edit_text`, sehingga chat tidak dipenuhi pesan baru.
@@ -222,6 +230,24 @@ Verdict: **✅ Terlihat resmi (dokumen NIB)** (≥ 80), **✅ Terlihat resmi (do
 OSS lain)** (≥ 75), **⚠️ Perlu dicek manual** (50–79), **❌ Tidak seperti dokumen
 OSS** (ada temuan fatal atau skor < 50), dan **❔ Tidak bisa dinilai** untuk PDF
 hasil scan tanpa lapisan teks.
+
+### Kalau yang dikirim foto, bukan PDF
+
+Membaca angka dari gambar butuh OCR (model), jadi foto **tidak** dianalisis
+isinya. Yang diperiksa hanya hal yang bisa dihitung tanpa model:
+
+| Pemeriksaan foto | Efek |
+|---|---|
+| Tag `Software`/`Comment` (EXIF atau teks PNG) menyebut penyunting | ❌ verdict penyuntingan |
+| Rasio sisi mendekati A4 (0,62–0,80 atau 1,25–1,62) | ⚠️ kalau bukan A4 (kemungkinan tangkapan layar) |
+| Sisi pendek ≥ 900 px | ⚠️ kalau di bawah 500 px |
+| Latar dominan putih | info: mirip scan dokumen |
+| Indikator kompresi (ELA blok datar) | info saja — indikator lemah, bukan bukti |
+
+Foto yang dikirim sebagai **foto** Telegram kehilangan EXIF dan dikompres;
+kirim sebagai **File/Dokumen** agar metadata tetap utuh. Untuk penilaian data
+NIB (angka, field, penanda OSS), kirim PDF aslinya — tombol
+**📄 Kirim PDF Asli (Cek Data)** langsung membuka mode itu.
 
 ### Kenapa tidak mengecek langsung ke OSS
 
@@ -323,7 +349,7 @@ menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
 python -m unittest discover -s tests -t .
 ```
 
-82 uji tanpa jaringan:
+94 uji tanpa jaringan:
 
 - `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
   variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.

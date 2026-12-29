@@ -43,6 +43,7 @@ from parser.nib_parser import (
 )
 from services.authenticity import NibHistory, analyze, read_pdf_metadata
 from services.duplicates import DuplicateTracker, SeenDocument, file_digest
+from services.image_forensics import analyze_image
 from services.pdf_converter import (
     ConversionError,
     convert_pdf,
@@ -118,6 +119,7 @@ class VerifyJob:
     digest: str
     report_text: str
     created: float
+    kind: str = "pdf"
 
 
 # ---------------------------------------------------------------------------
@@ -202,26 +204,38 @@ DUPLICATE_CANCELLED_TEXT = (
 )
 VERIFY_TEXT = (
     "<b>🔎 Cek Keaslian NIB</b>\n\n"
-    "Mode ini memeriksa apakah PDF NIB <b>sesuai format dokumen OSS</b>, "
-    "tanpa AI dan tanpa model apa pun. Yang dicek:\n"
-    "• NIB 13 digit dan konsistensi NIB di seluruh dokumen\n"
-    "• Penanda dokumen OSS (BKPM, Cipta Kerja, KBLI, skala usaha, dll.)\n"
-    "• Kelengkapan lima field, provinsi, kode pos, telepon, email\n"
-    "• Placeholder seperti CONTOH/DRAFT dan riwayat NIB dengan nama berbeda\n\n"
+    "Mode ini memeriksa dokumen NIB, tanpa AI dan tanpa model apa pun. "
+    "Dua jenis masukan:\n\n"
+    "<b>📄 PDF</b> — diperiksa penuh: NIB 13 digit, konsistensi NIB, penanda "
+    "dokumen OSS, field, provinsi, kode pos, telepon, email, placeholder, "
+    "dan riwayat NIB dengan nama berbeda.\n\n"
+    "<b>🖼️ Foto</b> — diperiksa metadata EXIF, aplikasi penyunting, rasio A4, "
+    "resolusi, dan pola kompresi (ELA). Angka NIB <b>tidak</b> dibaca dari "
+    "foto karena OCR butuh model.\n\n"
     "Hasilnya <b>bukan bukti registrasi</b> di OSS. Verifikasi resmi tetap "
     "di oss.go.id (tombol tersedia di laporan).\n\n"
-    "Tekan tombol di bawah, lalu kirim satu PDF NIB."
+    "Tekan tombol di bawah, lalu kirim PDF atau foto NIB."
 )
 VERIFY_ARMED_TEXT = (
-    "<b>📥 Menunggu PDF NIB</b>\n\n"
-    "Kirim file <b>.pdf</b> sekarang. Mode ini aktif 10 menit dan hanya "
-    "untuk satu PDF; setelah laporan keluar, PDF berikutnya kembali "
-    "dikonversi seperti biasa."
+    "<b>📥 Menunggu PDF atau foto NIB</b>\n\n"
+    "Kirim file <b>.pdf</b>, foto langsung, atau gambar sebagai Dokumen. "
+    "Mode ini aktif 10 menit dan hanya untuk satu dokumen; setelah laporan "
+    "keluar, file berikutnya kembali dikonversi seperti biasa."
 )
 VERIFY_EXPIRED_TEXT = (
     "⌛ <b>Data verifikasi kedaluwarsa</b>\n\n"
     "PDF sementara hanya disimpan 15 menit. Kirim ulang PDF lewat menu "
     "<b>🔎 Cek Keaslian NIB</b>."
+)
+PHOTO_HINT_TEXT = (
+    "ℹ️ <b>Foto hanya dipakai untuk cek keaslian</b>\n\n"
+    "Untuk mengubah dokumen menjadi JPEG 300 DPI, kirim file <b>PDF</b>. "
+    "Kalau ingin memeriksa foto NIB, buka <b>🔎 Cek Keaslian NIB</b> dulu."
+)
+PHOTO_CHECKING_TEXT = "⏳ Memeriksa foto NIB..."
+PHOTO_ERROR_TEXT = (
+    "⚠️ <b>Foto tidak bisa dibaca</b>\n\n"
+    "Kirim foto JPG/PNG biasa, atau kirim PDF NIB aslinya."
 )
 VERIFY_SCAN_TEXT = (
     "❔ <b>Tidak bisa dinilai</b>\n\n"
@@ -446,6 +460,12 @@ def looks_like_pdf(name: str | None, mime: str | None) -> bool:
     name = (name or "").lower()
     mime = (mime or "").lower()
     return name.endswith(".pdf") or mime in {"application/pdf", "application/x-pdf"}
+
+
+def looks_like_image(name: str | None, mime: str | None) -> bool:
+    name = (name or "").lower()
+    mime = (mime or "").lower()
+    return mime.startswith("image/") or name.endswith((".jpg", ".jpeg", ".png", ".webp"))
 
 
 def chat_id_of(callback: CallbackQuery) -> int:
@@ -773,6 +793,63 @@ def build_report_html(report) -> str:
     return "\n".join(lines)[:4000]
 
 
+def build_photo_html(report) -> str:
+    lines = [
+        "<b>🔎 Hasil Cek Foto NIB</b>",
+        f"Status: <b>{html.escape(report.title)}</b>",
+        f"Skor: <b>{report.score}/100</b>",
+        f"Gambar: {report.width}×{report.height} {report.fmt}",
+        "",
+    ]
+    lines.extend(
+        f"{REPORT_ICONS.get(check.level, '•')} {html.escape(check.text)}"
+        for check in report.checks
+    )
+    lines.append("")
+    lines.append("Pemeriksaan offline tanpa AI. Verifikasi resmi: oss.go.id")
+    return "\n".join(lines)[:4000]
+
+
+async def run_photo_check(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    status_message: Message,
+    job_dir: Path,
+    image_path: Path,
+    file_name: str,
+    compressed: bool,
+) -> None:
+    """Analisis foto NIB: metadata + geometri + ELA, tanpa membaca teks."""
+    VMODE.pop(user_id, None)
+    await bot.send_chat_action(chat_id, ChatAction.TYPING)
+    report = await asyncio.to_thread(analyze_image, image_path, compressed)
+    token = uuid.uuid4().hex[:12]
+    VJOBS[token] = VerifyJob(
+        token=token,
+        user_id=user_id,
+        chat_id=chat_id,
+        job_dir=job_dir,
+        pdf_path=image_path,
+        file_name=file_name,
+        digest="",
+        report_text=report.as_text(),
+        created=time.time(),
+        kind="photo",
+    )
+    STATS.verifications += 1
+    STATS.users.add(user_id)
+    with contextlib.suppress(Exception):
+        await status_message.delete()
+    await bot.send_message(
+        chat_id,
+        build_photo_html(report),
+        reply_markup=kb.photo_report_kb(token, config.OSS_CHECK_URL),
+        parse_mode=ParseMode.HTML,
+    )
+    log.info("cek foto: %s (skor %s, %s)", file_name, report.score, report.verdict)
+
+
 async def run_verification(
     bot: Bot,
     chat_id: int,
@@ -830,6 +907,53 @@ async def run_verification(
     log.info("verifikasi NIB: %s (skor %s, %s)", file_name, report.score, report.verdict)
 
 
+async def handle_image(
+    message: Message,
+    bot: Bot,
+    file,
+    file_name: str,
+    compressed: bool,
+) -> None:
+    user_id = message.from_user.id
+    if not rate_limit_ok(user_id):
+        await message.reply(RATE_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+        return
+    if USER_PENDING[user_id] >= config.PER_USER_JOBS:
+        await message.reply(RATE_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+        return
+
+    status_message = await message.reply(PHOTO_CHECKING_TEXT)
+    job_dir = config.TEMP_DIR / uuid.uuid4().hex
+    suffix = Path(file_name).suffix.lower() or ".jpg"
+    image_path = job_dir / f"foto{suffix}"
+    try:
+        async with USER_LOCKS[user_id]:
+            job_dir.mkdir(parents=True, exist_ok=True)
+            await bot.download(file, destination=image_path)
+    except Exception:
+        STATS.failures += 1
+        log.exception("gagal mengunduh gambar %s", file_name)
+        shutil.rmtree(job_dir, ignore_errors=True)
+        with contextlib.suppress(Exception):
+            await status_message.delete()
+        await message.reply(PHOTO_ERROR_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+        return
+
+    await run_photo_check(
+        bot, message.chat.id, user_id, status_message, job_dir, image_path, file_name, compressed
+    )
+
+
+@router.message(F.photo)
+async def on_photo(message: Message, bot: Bot) -> None:
+    if message.from_user is None or not message.photo:
+        return
+    if not verify_mode_active(message.from_user.id):
+        await message.reply(PHOTO_HINT_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+        return
+    await handle_image(message, bot, message.photo[-1], "foto.jpg", compressed=True)
+
+
 @router.message(F.document)
 async def on_document(message: Message, bot: Bot) -> None:
     document = message.document
@@ -837,7 +961,18 @@ async def on_document(message: Message, bot: Bot) -> None:
         return
 
     file_name = document.file_name or "dokumen.pdf"
-    if not looks_like_pdf(document.file_name, document.mime_type):
+    user_id = message.from_user.id
+    is_pdf = looks_like_pdf(document.file_name, document.mime_type)
+    if not is_pdf:
+        if looks_like_image(document.file_name, document.mime_type) and verify_mode_active(user_id):
+            await handle_image(
+                message,
+                bot,
+                document,
+                file_name or "foto.jpg",
+                compressed=False,
+            )
+            return
         await message.reply(NOT_PDF_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
         return
 
@@ -845,7 +980,6 @@ async def on_document(message: Message, bot: Bot) -> None:
         await message.reply(TOO_BIG_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
         return
 
-    user_id = message.from_user.id
     if not rate_limit_ok(user_id):
         await message.reply(RATE_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
         return
@@ -978,6 +1112,9 @@ async def on_verify_convert(callback: CallbackQuery) -> None:
     job = VJOBS.get(token)
     if job is None or job.user_id != callback.from_user.id:
         await callback.answer("Tombol sudah kedaluwarsa", show_alert=True)
+        return
+    if job.kind != "pdf":
+        await callback.answer("Laporan foto tidak bisa dikonversi", show_alert=True)
         return
     if not job.pdf_path.exists():
         VJOBS.pop(token, None)

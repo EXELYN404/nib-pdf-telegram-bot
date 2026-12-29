@@ -96,5 +96,24 @@ def verify_report_kb(token: str, oss_url: str) -> InlineKeyboardMarkup:
     )
 
 
+def photo_report_kb(token: str, oss_url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📋 Salin Laporan", callback_data=f"{VERIFY_COPY_PREFIX}{token}"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📄 Kirim PDF Asli (Cek Data)", callback_data=VERIFY_START
+                )
+            ],
+            [InlineKeyboardButton(text="🌐 Cek Resmi di OSS", url=oss_url)],
+            [InlineKeyboardButton(text="🏠 Menu Utama", callback_data=HOME)],
+        ]
+    )
+
+
 def home_only_kb() -> InlineKeyboardMarkup:
     return _keyboard((("🏠 Menu Utama", HOME),))

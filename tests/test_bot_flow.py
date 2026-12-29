@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import email
 import email.policy
+import io
 import json
 import tempfile
 import time
@@ -90,6 +91,20 @@ def make_pdf_bytes(pages: int = 1, lines: list[str] | None = None) -> bytes:
     data = document.tobytes()
     document.close()
     return data
+
+
+def make_image_bytes(width: int = 1240, height: int = 1754) -> bytes:
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (width, height), "white")
+    draw = ImageDraw.Draw(image)
+    y = 80
+    for _ in range(28):
+        draw.rectangle([90, y, 700, y + 14], fill=(20, 20, 25))
+        y += 48
+    buffer = io.BytesIO()
+    image.save(buffer, "JPEG", quality=90)
+    return buffer.getvalue()
 
 
 def message_json(message_id: int, text: str | None = None, photo: bool = False) -> dict:
@@ -573,7 +588,7 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Cek Keaslian NIB", self.fake.last("editMessageText")["text"])
 
         await self.feed(self.callback_update("verify:start", message_id=60, text="menu"))
-        self.assertIn("Menunggu PDF NIB", self.fake.last("editMessageText")["text"])
+        self.assertIn("Menunggu PDF atau foto NIB", self.fake.last("editMessageText")["text"])
         self.assertIn(USER_ID, self.bot_module.VMODE)
 
         await self.feed(
@@ -604,6 +619,72 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
 
         await self.feed(self.callback_update(go_token, message_id=61, text="laporan"))
         self.assertEqual(len(self.fake.calls("sendPhoto")), 1, "tombol konversi harus kirim JPEG")
+
+    async def test_photo_check_in_verify_mode(self) -> None:
+        self.fake.pdf_bytes = make_image_bytes()
+        await self.feed(self.callback_update("verify:start", message_id=70, text="menu"))
+
+        photo_message = self.user_message(71)
+        photo_message["photo"] = [
+            {
+                "file_id": "photo-file",
+                "file_unique_id": "photo-unique",
+                "width": 1240,
+                "height": 1754,
+                "file_size": len(self.fake.pdf_bytes),
+            }
+        ]
+        await self.feed(self.message_update(photo_message))
+
+        report = next(
+            fields
+            for fields in self.fake.calls("sendMessage")
+            if "Hasil Cek Foto NIB" in fields.get("text", "")
+        )
+        self.assertIn("Tanpa OCR", report["text"])
+        self.assertNotIn(USER_ID, self.bot_module.VMODE, "mode verifikasi sekali pakai")
+
+        buttons = [
+            button
+            for row in json.loads(report["reply_markup"])["inline_keyboard"]
+            for button in row
+        ]
+        self.assertTrue(any(button["callback_data"] == "verify:start" for button in buttons))
+        self.assertTrue(any(button.get("url") for button in buttons))
+
+    async def test_photo_outside_verify_mode_gets_hint(self) -> None:
+        self.fake.pdf_bytes = make_image_bytes()
+        photo_message = self.user_message(72)
+        photo_message["photo"] = [
+            {
+                "file_id": "photo-file",
+                "file_unique_id": "photo-unique",
+                "width": 1240,
+                "height": 1754,
+                "file_size": 1000,
+            }
+        ]
+        await self.feed(self.message_update(photo_message))
+        hint = self.fake.last("sendMessage")
+        self.assertIn("Foto hanya dipakai untuk cek keaslian", hint["text"])
+
+    async def test_image_document_in_verify_mode_is_checked(self) -> None:
+        self.fake.pdf_bytes = make_image_bytes()
+        await self.feed(self.callback_update("verify:start", message_id=73, text="menu"))
+        document = {
+            "file_id": "img-file",
+            "file_unique_id": "img-unique",
+            "file_name": "nib.png",
+            "mime_type": "image/png",
+            "file_size": len(self.fake.pdf_bytes),
+        }
+        await self.feed(self.message_update(self.user_message(74, document=document)))
+        report = next(
+            fields
+            for fields in self.fake.calls("sendMessage")
+            if "Hasil Cek Foto NIB" in fields.get("text", "")
+        )
+        self.assertIn("Tanpa OCR", report["text"])
 
     async def test_verify_copy_sends_plain_report(self) -> None:
         self.fake.pdf_bytes = make_pdf_bytes(lines=OSS_LINES)
