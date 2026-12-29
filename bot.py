@@ -171,7 +171,7 @@ DUPLICATE_TEXT = (
     "⚠️ <b>PDF ini sudah pernah dikonversi</b>\n\n"
     "Nama file: <i>{file_name}</i>\n"
     "Dikonversi: {ago}\n\n"
-    "Kirim ulang atau lanjutkan?"
+    "Mau konversi ulang atau batalkan?"
 )
 DUPLICATE_CANCELLED_TEXT = (
     "❌ <b>Konversi dibatalkan</b>\n\n"
