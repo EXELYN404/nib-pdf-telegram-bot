@@ -12,6 +12,8 @@ STATUS = "menu:status"
 REFRESH = "status:refresh"
 COPY_PREFIX = "copy:"
 HD_PREFIX = "hd:"
+DUP_GO_PREFIX = "dup:go:"
+DUP_NO_PREFIX = "dup:no:"
 CLOSE = "ui:close"
 
 
@@ -53,6 +55,13 @@ def result_kb(token: str) -> InlineKeyboardMarkup:
 
 def copy_text_kb() -> InlineKeyboardMarkup:
     return _keyboard((("🗑️ Tutup", CLOSE),))
+
+
+def duplicate_kb(token: str) -> InlineKeyboardMarkup:
+    return _keyboard(
+        (("✅ Lanjut Konversi", f"{DUP_GO_PREFIX}{token}"),),
+        (("❌ Batal", f"{DUP_NO_PREFIX}{token}"),),
+    )
 
 
 def home_only_kb() -> InlineKeyboardMarkup:

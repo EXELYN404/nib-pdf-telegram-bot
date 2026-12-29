@@ -20,13 +20,17 @@ NOMOR INDUK BERUSAHA (NIB) 1234567890123
   `poppler` (ringan di Termux) dengan fallback otomatis ke `PyMuPDF` (`fitz`).
 - **Ekstraksi teks sadar tata letak**: baris disusun dari koordinat kata
   (PyMuPDF), lalu `pypdf` mode layout, lalu `pdfplumber`. Label dan nilainya
-  tidak tercampur walau PDF-nya multi-kolom.
-  lalu diurai oleh parser regex khusus layout NIB OSS — tanpa AI.
+  tidak tercampur walau PDF-nya multi-kolom, lalu diurai oleh parser regex
+  khusus layout NIB OSS — tanpa AI.
 - **Caption lima field**: Nama Perusahaan, Alamat Kantor, Nomor Telepon, Email,
   dan NIB 13 digit. Field yang tidak ditemukan ditulis `-`.
 - **Anti-spam publik**: `asyncio.Semaphore(2)` untuk antrean global, batas job
   per user, dan rate-limit 8 file/menit per user. Request yang menunggu
   **ditahan**, bukan digagalkan.
+- **Deteksi PDF duplikat**: isi PDF di-hash SHA-256 per pengguna. Kalau PDF yang
+  sama dikirim lagi dalam satu jam, bot tidak langsung mengonversi, tapi
+  menampilkan peringatan + tombol **Lanjut Konversi** / **Batal**. Ingatan ini
+  disimpan di RAM (hilang saat bot restart) dan berlaku per pengguna.
 - **UI 100% tombol**: menu utama, panduan, status server real-time (antrean, RAM,
   uptime, mesin render), serta tombol **Salin Teks Data**, **Unduh JPEG Asli (HD)**,
   dan **Menu Utama** di setiap hasil.
@@ -49,8 +53,9 @@ nib-pdf-telegram-bot/
 ├── parser/
 │   └── nib_parser.py       # parser regex + penyusun caption
 ├── services/
+│   ├── duplicates.py       # hash SHA-256 + pelacak PDF duplikat
 │   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
-├── tests/                  # 51 uji: parser, pipeline PDF, alur bot (fake API)
+├── tests/                  # 62 uji: parser, pipeline PDF, alur bot (fake API)
 ├── start.sh                # wake-lock, bersihkan temp, auto-restart
 ├── requirements.txt
 ├── .env.example
@@ -146,6 +151,9 @@ python bot.py
 5. **Hanya halaman 1** yang dikonversi. PDF multi-halaman tetap dibaca teksnya
    (hingga 3 halaman) agar data NIB tidak hilang, lalu bot memberi catatan
    `Hanya halaman 1 dari N yang dikonversi`.
+6. **PDF duplikat** (isi sama, dikirim lagi dalam 1 jam) tidak langsung
+   dikonversi. Bot mengirim peringatan + tombol **✅ Lanjut Konversi** dan
+   **❌ Batal**; tombol berlaku 10 menit.
 
 File non-PDF langsung mendapat peringatan ramah + tombol **🏠 Menu Utama**.
 File di atas 20 MB (batas unduh Bot API) juga ditolak dengan pesan jelas.
@@ -158,6 +166,7 @@ File di atas 20 MB (batas unduh Bot API) juga ditolak dengan pesan jelas.
 | Panduan / Convert | `🔙 Kembali` |
 | Status Server | `🔄 Refresh`, `🔙 Kembali` |
 | Hasil konversi | `📋 Salin Teks Data`, `🖼️ Unduh JPEG Asli (HD)`, `🏠 Menu Utama` |
+| Peringatan duplikat | `✅ Lanjut Konversi`, `❌ Batal` |
 | Pesan data | `🗑️ Tutup` |
 
 Semua navigasi memakai `edit_text`, sehingga chat tidak dipenuhi pesan baru.
@@ -210,6 +219,8 @@ Semua di `config.py`:
 | `JPEG_QUALITY` | `100` | Kualitas JPEG |
 | `PAGES_TO_RENDER` | `1` | Jumlah halaman yang dirender (hanya halaman pertama) |
 | `TEXT_PAGES` | `3` | Halaman yang dibaca untuk mengekstrak data NIB |
+| `DUPLICATE_WINDOW_SECONDS` | `3600` | Lama PDF yang sama dianggap duplikat |
+| `DUPLICATE_CONFIRM_TTL` | `600` | Masa berlaku tombol Lanjut/Batal |
 | `MAX_PDF_BYTES` | `20 MB` | Batas unduh Bot API |
 | `CAPTION_SOFT_LIMIT` | `1000` | Ambang pemotongan alamat |
 | `TEMP_TTL_SECONDS` | `900` | Umur file sementara (15 menit) |
@@ -241,7 +252,7 @@ menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
 python -m unittest discover -s tests -t .
 ```
 
-51 uji tanpa jaringan:
+62 uji tanpa jaringan:
 
 - `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
   variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.

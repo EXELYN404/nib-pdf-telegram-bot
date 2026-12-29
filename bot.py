@@ -39,6 +39,7 @@ from parser.nib_parser import (
     build_caption,
     build_data_text,
 )
+from services.duplicates import DuplicateTracker, SeenDocument, file_digest
 from services.pdf_converter import (
     ConversionError,
     convert_pdf,
@@ -55,6 +56,8 @@ USER_LOCKS: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 RATE: dict[int, deque[float]] = defaultdict(deque)
 USER_PENDING: dict[int, int] = defaultdict(int)
 ARTIFACTS: dict[str, "Artifact"] = {}
+DUPLICATES = DuplicateTracker(config.DUPLICATE_WINDOW_SECONDS)
+PENDING: dict[str, "PendingJob"] = {}
 START_TIME = time.monotonic()
 
 
@@ -64,6 +67,7 @@ class Stats:
     waiting: int = 0
     conversions: int = 0
     failures: int = 0
+    duplicates: int = 0
     users: set[int] = field(default_factory=set)
 
 
@@ -77,6 +81,20 @@ class Artifact:
     nib: str
     created: float
     user_id: int
+
+
+@dataclass
+class PendingJob:
+    """PDF duplikat yang menunggu keputusan Lanjut/Batal dari pengguna."""
+
+    token: str
+    user_id: int
+    chat_id: int
+    job_dir: Path
+    pdf_path: Path
+    file_name: str
+    digest: str
+    created: float
 
 
 # ---------------------------------------------------------------------------
@@ -114,8 +132,10 @@ GUIDE_TEXT = (
     "• <b>🖼️ Unduh JPEG Asli (HD)</b> — file 300 DPI tanpa kompresi.\n"
     "• <b>🏠 Menu Utama</b> — kembali ke dashboard.\n\n"
     "Field yang tidak ada di PDF akan ditulis <code>-</code>. "
-    "Halaman 2 dan seterusnya dikirim dengan caption "
-    "<code>Halaman n - NIB …</code>."
+    "Hanya halaman 1 yang dikonversi; data tetap dibaca dari tiga halaman "
+    "pertama.\n\n"
+    "Kalau PDF yang sama dikirim lagi dalam satu jam, bot minta konfirmasi "
+    "<b>Lanjut</b> atau <b>Batal</b> agar tidak terkonversi dua kali."
 )
 
 PROCESSING_TEXT = "⏳ Memproses dokumen NIB..."
@@ -147,6 +167,16 @@ EXPIRED_TEXT = (
     "File sementara hanya disimpan 15 menit. Kirim ulang PDF NIB untuk "
     "mendapatkan tombol baru."
 )
+DUPLICATE_TEXT = (
+    "⚠️ <b>PDF ini sudah pernah dikonversi</b>\n\n"
+    "Nama file: <i>{file_name}</i>\n"
+    "Dikonversi: {ago}\n\n"
+    "Kirim ulang atau lanjutkan?"
+)
+DUPLICATE_CANCELLED_TEXT = (
+    "❌ <b>Konversi dibatalkan</b>\n\n"
+    "PDF ini tidak diproses ulang. Kirim PDF lain kapan saja."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +194,19 @@ def format_duration(seconds: float) -> str:
     if minutes:
         return f"{minutes}m {seconds}s"
     return f"{seconds}s"
+
+
+def format_ago(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "baru saja"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes} menit lalu"
+    hours = minutes // 60
+    if hours < 24:
+        return f"{hours} jam lalu"
+    return f"{hours // 24} hari lalu"
 
 
 def module_available(name: str) -> bool:
@@ -281,6 +324,7 @@ def build_status_text() -> str:
         f"<b>Mesin render</b>: {render_engine()}\n"
         f"<b>Total konversi</b>: {STATS.conversions}\n"
         f"<b>Gagal</b>: {STATS.failures}\n"
+        f"<b>Duplikat dicegah</b>: {STATS.duplicates}\n"
         f"<b>Pengguna dilayani</b>: {len(STATS.users)}\n"
         f"<b>File sementara</b>: {files} ({human_size(size)})\n\n"
         f"<b>Status</b>: {ready}"
@@ -324,6 +368,10 @@ def cleanup_temp(force: bool = False) -> tuple[int, int]:
         if now - artifact.created > config.TEMP_TTL_SECONDS or not artifact.path.exists()
     ]:
         ARTIFACTS.pop(token, None)
+    for token, job in list(PENDING.items()):
+        if now - job.created > config.DUPLICATE_CONFIRM_TTL or not job.pdf_path.exists():
+            PENDING.pop(token, None)
+            shutil.rmtree(job.job_dir, ignore_errors=True)
     return removed, freed
 
 
@@ -498,13 +546,14 @@ async def on_download_hd(callback: CallbackQuery) -> None:
 # ---------------------------------------------------------------------------
 async def process_document(
     bot: Bot,
-    message: Message,
+    chat_id: int,
+    user_id: int,
     status_message: Message,
     job_dir: Path,
     pdf_path: Path,
     file_name: str,
 ) -> None:
-    await bot.send_chat_action(message.chat.id, ChatAction.UPLOAD_PHOTO)
+    await bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO)
     result = await asyncio.to_thread(
         convert_pdf,
         pdf_path,
@@ -515,9 +564,9 @@ async def process_document(
         text_pages=config.TEXT_PAGES,
         source_name=file_name,
     )
-    await send_results(bot, message.chat.id, message.from_user.id, result)
+    await send_results(bot, chat_id, user_id, result)
     STATS.conversions += 1
-    STATS.users.add(message.from_user.id)
+    STATS.users.add(user_id)
     log.info(
         "konversi selesai: %s (%s halaman, %s)",
         file_name,
@@ -526,6 +575,113 @@ async def process_document(
     )
     with contextlib.suppress(Exception):
         await status_message.delete()
+
+
+async def run_conversion(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    status_message: Message,
+    job_dir: Path,
+    pdf_path: Path,
+    file_name: str,
+    digest: str,
+) -> None:
+    """Antrekan konversi, kirim hasil, lalu ingat hash PDF sebagai sudah dikonversi."""
+    USER_PENDING[user_id] += 1
+    STATS.waiting += 1
+    try:
+        await SEMAPHORE.acquire()
+    except BaseException:
+        STATS.waiting -= 1
+        USER_PENDING[user_id] = max(0, USER_PENDING[user_id] - 1)
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+    STATS.waiting -= 1
+    STATS.active += 1
+
+    try:
+        await process_document(
+            bot, chat_id, user_id, status_message, job_dir, pdf_path, file_name
+        )
+        DUPLICATES.remember(user_id, digest, file_name)
+    except ConversionError as exc:
+        STATS.failures += 1
+        log.warning("konversi gagal (%s): %s", file_name, exc)
+        with contextlib.suppress(Exception):
+            await status_message.delete()
+        await bot.send_message(
+            chat_id,
+            f"⚠️ <b>Gagal memproses PDF</b>\n\n{exc}",
+            reply_markup=kb.home_only_kb(),
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        STATS.failures += 1
+        log.exception("error tak terduga saat memproses %s", file_name)
+        with contextlib.suppress(Exception):
+            await status_message.delete()
+        await bot.send_message(
+            chat_id, ERROR_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML
+        )
+    finally:
+        STATS.active -= 1
+        SEMAPHORE.release()
+        USER_PENDING[user_id] = max(0, USER_PENDING[user_id] - 1)
+        # JPEG hasil tetap disimpan untuk tombol HD; folder dibersihkan cleanup_temp.
+        with contextlib.suppress(OSError):
+            pdf_path.unlink(missing_ok=True)
+        gc.collect()
+
+
+def pending_for(user_id: int, digest: str) -> "PendingJob | None":
+    for job in PENDING.values():
+        if job.user_id == user_id and job.digest == digest:
+            return job
+    return None
+
+
+async def ask_duplicate(
+    bot: Bot,
+    message: Message,
+    status_message: Message,
+    user_id: int,
+    job_dir: Path,
+    pdf_path: Path,
+    file_name: str,
+    digest: str,
+    previous: SeenDocument,
+) -> None:
+    """Tahan konversi dan minta pengguna memilih Lanjut atau Batal."""
+    existing = pending_for(user_id, digest)
+    if existing is not None and existing.pdf_path.exists():
+        # Kiriman ulang memakai file dan tombol yang sama agar tidak menumpuk.
+        shutil.rmtree(job_dir, ignore_errors=True)
+        token = existing.token
+    else:
+        if existing is not None:
+            PENDING.pop(existing.token, None)
+            shutil.rmtree(existing.job_dir, ignore_errors=True)
+        token = uuid.uuid4().hex[:12]
+        PENDING[token] = PendingJob(
+            token=token,
+            user_id=user_id,
+            chat_id=message.chat.id,
+            job_dir=job_dir,
+            pdf_path=pdf_path,
+            file_name=file_name,
+            digest=digest,
+            created=time.time(),
+        )
+    STATS.duplicates += 1
+    with contextlib.suppress(Exception):
+        await status_message.delete()
+    await bot.send_message(
+        message.chat.id,
+        DUPLICATE_TEXT.format(file_name=file_name, ago=format_ago(previous.age_seconds())),
+        reply_markup=kb.duplicate_kb(token),
+        parse_mode=ParseMode.HTML,
+    )
 
 
 @router.message(F.document)
@@ -552,49 +708,84 @@ async def on_document(message: Message, bot: Bot) -> None:
         return
 
     status_message = await message.reply(PROCESSING_TEXT)
-    USER_PENDING[user_id] += 1
-    STATS.waiting += 1
-    try:
-        await SEMAPHORE.acquire()
-    except BaseException:
-        STATS.waiting -= 1
-        USER_PENDING[user_id] = max(0, USER_PENDING[user_id] - 1)
-        raise
-    STATS.waiting -= 1
-    STATS.active += 1
-
     job_dir = config.TEMP_DIR / uuid.uuid4().hex
     pdf_path = job_dir / f"{safe_filename(file_name)}.pdf"
     try:
         async with USER_LOCKS[user_id]:
             job_dir.mkdir(parents=True, exist_ok=True)
             await bot.download(document, destination=pdf_path)
-            await process_document(
-                bot, message, status_message, job_dir, pdf_path, file_name
-            )
-    except ConversionError as exc:
-        STATS.failures += 1
-        log.warning("konversi gagal (%s): %s", file_name, exc)
-        with contextlib.suppress(Exception):
-            await status_message.delete()
-        await message.reply(
-            f"⚠️ <b>Gagal memproses PDF</b>\n\n{exc}",
-            reply_markup=kb.home_only_kb(),
-            parse_mode=ParseMode.HTML,
-        )
+            digest = await asyncio.to_thread(file_digest, pdf_path)
     except Exception:
         STATS.failures += 1
-        log.exception("error tak terduga saat memproses %s", file_name)
+        log.exception("gagal mengunduh %s", file_name)
+        shutil.rmtree(job_dir, ignore_errors=True)
         with contextlib.suppress(Exception):
             await status_message.delete()
         await message.reply(ERROR_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
-    finally:
-        STATS.active -= 1
-        SEMAPHORE.release()
-        USER_PENDING[user_id] = max(0, USER_PENDING[user_id] - 1)
-        with contextlib.suppress(OSError):
-            pdf_path.unlink(missing_ok=True)
-        gc.collect()
+        return
+
+    previous = DUPLICATES.check(user_id, digest)
+    if previous is not None:
+        await ask_duplicate(
+            bot, message, status_message, user_id, job_dir, pdf_path, file_name, digest, previous
+        )
+        return
+
+    await run_conversion(
+        bot, message.chat.id, user_id, status_message, job_dir, pdf_path, file_name, digest
+    )
+
+
+@router.callback_query(F.data.startswith(kb.DUP_GO_PREFIX))
+async def on_duplicate_continue(callback: CallbackQuery) -> None:
+    token = (callback.data or "").removeprefix(kb.DUP_GO_PREFIX)
+    job = PENDING.get(token)
+    if job is None or job.user_id != callback.from_user.id:
+        await callback.answer("Tombol sudah kedaluwarsa", show_alert=True)
+        return
+    if not job.pdf_path.exists():
+        PENDING.pop(token, None)
+        shutil.rmtree(job.job_dir, ignore_errors=True)
+        await callback.answer("File sementara sudah dihapus", show_alert=True)
+        await callback.bot.send_message(
+            job.chat_id, EXPIRED_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML
+        )
+        return
+
+    PENDING.pop(token, None)
+    await callback.answer("Melanjutkan konversi...")
+    status_message = callback.message
+    if status_message is not None:
+        with contextlib.suppress(Exception):
+            await status_message.edit_text(PROCESSING_TEXT)
+    await run_conversion(
+        callback.bot,
+        job.chat_id,
+        job.user_id,
+        status_message,
+        job.job_dir,
+        job.pdf_path,
+        job.file_name,
+        job.digest,
+    )
+
+
+@router.callback_query(F.data.startswith(kb.DUP_NO_PREFIX))
+async def on_duplicate_cancel(callback: CallbackQuery) -> None:
+    token = (callback.data or "").removeprefix(kb.DUP_NO_PREFIX)
+    job = PENDING.pop(token, None)
+    if job is None or job.user_id != callback.from_user.id:
+        await callback.answer("Tombol sudah kedaluwarsa", show_alert=True)
+        return
+    shutil.rmtree(job.job_dir, ignore_errors=True)
+    await callback.answer("Dibatalkan")
+    if callback.message is not None:
+        with contextlib.suppress(Exception):
+            await callback.message.edit_text(
+                DUPLICATE_CANCELLED_TEXT,
+                reply_markup=kb.home_only_kb(),
+                parse_mode=ParseMode.HTML,
+            )
 
 
 # ---------------------------------------------------------------------------

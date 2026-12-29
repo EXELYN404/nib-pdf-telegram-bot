@@ -33,6 +33,12 @@ RATE_WINDOW_SECONDS = 60         # panjang jendela rate-limit
 PER_USER_FILES_PER_WINDOW = 8    # maksimal file PDF per user per jendela
 
 # ---------------------------------------------------------------------------
+# Deteksi PDF duplikat
+# ---------------------------------------------------------------------------
+DUPLICATE_WINDOW_SECONDS = 60 * 60   # PDF sama dianggap duplikat selama 1 jam
+DUPLICATE_CONFIRM_TTL = 10 * 60      # tombol Lanjut/Batal berlaku 10 menit
+
+# ---------------------------------------------------------------------------
 # Konversi PDF
 # ---------------------------------------------------------------------------
 RENDER_DPI = 300

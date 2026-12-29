@@ -264,12 +264,20 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
             self.__class__.dispatcher = dispatcher
         self.dispatcher = self.__class__.dispatcher
         bot_module.ARTIFACTS.clear()
+        bot_module.PENDING.clear()
+        bot_module.DUPLICATES.clear()
+        bot_module.RATE.clear()
+        bot_module.USER_PENDING.clear()
 
     async def asyncTearDown(self) -> None:
         await self.bot.session.close()
         self.server.shutdown()
         self.server.server_close()
         self.bot_module.ARTIFACTS.clear()
+        self.bot_module.PENDING.clear()
+        self.bot_module.DUPLICATES.clear()
+        self.bot_module.RATE.clear()
+        self.bot_module.USER_PENDING.clear()
 
     async def feed(self, payload: dict) -> None:
         await self.dispatcher.feed_update(self.bot, Update.model_validate(payload))
@@ -429,6 +437,114 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         )
         note = self.fake.last("sendMessage")
         self.assertIn("Hanya halaman 1 dari 3", note["text"])
+
+    def pdf_document(self) -> dict:
+        return {
+            "file_id": "doc-file",
+            "file_unique_id": "doc-unique",
+            "file_name": "nib.pdf",
+            "mime_type": "application/pdf",
+            "file_size": len(self.fake.pdf_bytes),
+        }
+
+    async def test_duplicate_pdf_asks_confirmation_then_continue(self) -> None:
+        await self.feed(self.message_update(self.user_message(10, document=self.pdf_document())))
+        self.assertEqual(len(self.fake.calls("sendPhoto")), 1)
+
+        await self.feed(self.message_update(self.user_message(11, document=self.pdf_document())))
+        self.assertEqual(len(self.fake.calls("sendPhoto")), 1, "duplikat tidak boleh langsung dikonversi")
+        prompts = [
+            fields
+            for fields in self.fake.calls("sendMessage")
+            if "sudah pernah dikonversi" in fields.get("text", "")
+        ]
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("nib.pdf", prompts[0]["text"])
+        markup = json.loads(prompts[0]["reply_markup"])
+        buttons = [button for row in markup["inline_keyboard"] for button in row]
+        self.assertEqual([b["text"] for b in buttons], ["✅ Lanjut Konversi", "❌ Batal"])
+        self.assertTrue(buttons[0]["callback_data"].startswith("dup:go:"))
+        self.assertTrue(buttons[1]["callback_data"].startswith("dup:no:"))
+
+        token = buttons[0]["callback_data"].removeprefix("dup:go:")
+        self.assertIn(token, self.bot_module.PENDING)
+        await self.feed(self.callback_update(f"dup:go:{token}", message_id=1000))
+        self.assertEqual(len(self.fake.calls("sendPhoto")), 2)
+        self.assertEqual(self.bot_module.PENDING, {})
+        self.assertIn(1000, self.fake.deleted)
+
+    async def test_duplicate_cancel_stops_conversion(self) -> None:
+        await self.feed(self.message_update(self.user_message(12, document=self.pdf_document())))
+        await self.feed(self.message_update(self.user_message(13, document=self.pdf_document())))
+        prompt = next(
+            fields
+            for fields in self.fake.calls("sendMessage")
+            if "sudah pernah dikonversi" in fields.get("text", "")
+        )
+        buttons = [
+            button
+            for row in json.loads(prompt["reply_markup"])["inline_keyboard"]
+            for button in row
+        ]
+        token = buttons[1]["callback_data"].removeprefix("dup:no:")
+        photos_before = len(self.fake.calls("sendPhoto"))
+
+        await self.feed(self.callback_update(f"dup:no:{token}", message_id=1000))
+        self.assertEqual(len(self.fake.calls("sendPhoto")), photos_before)
+        self.assertEqual(self.bot_module.PENDING, {})
+        cancelled = self.fake.last("editMessageText")
+        self.assertIn("dibatalkan", cancelled["text"])
+
+    async def test_duplicate_pending_prompt_is_reused(self) -> None:
+        document = self.pdf_document()
+        await self.feed(self.message_update(self.user_message(20, document=document)))
+        await self.feed(self.message_update(self.user_message(21, document=document)))
+        first = [
+            fields
+            for fields in self.fake.calls("sendMessage")
+            if "sudah pernah dikonversi" in fields.get("text", "")
+        ]
+        self.assertEqual(len(first), 1)
+
+        await self.feed(self.message_update(self.user_message(22, document=document)))
+        prompts = [
+            fields
+            for fields in self.fake.calls("sendMessage")
+            if "sudah pernah dikonversi" in fields.get("text", "")
+        ]
+        self.assertEqual(len(prompts), 2)
+        first_token = json.loads(first[0]["reply_markup"])["inline_keyboard"][0][0][
+            "callback_data"
+        ]
+        second_token = json.loads(prompts[-1]["reply_markup"])["inline_keyboard"][0][0][
+            "callback_data"
+        ]
+        self.assertEqual(first_token, second_token, "tombol lama dan baru harus sama")
+        self.assertEqual(len(self.bot_module.PENDING), 1)
+
+    async def test_cleanup_removes_expired_pending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp) / "job"
+            job_dir.mkdir()
+            job = self.bot_module.PendingJob(
+                token="lama",
+                user_id=USER_ID,
+                chat_id=CHAT_ID,
+                job_dir=job_dir,
+                pdf_path=job_dir / "nib.pdf",
+                file_name="nib.pdf",
+                digest="abc",
+                created=0.0,
+            )
+            self.bot_module.PENDING["lama"] = job
+            self.bot_module.cleanup_temp()
+            self.assertNotIn("lama", self.bot_module.PENDING)
+            self.assertFalse(job_dir.exists())
+
+    async def test_duplicate_prompt_expired_token(self) -> None:
+        await self.feed(self.callback_update("dup:go:tidakada", message_id=1000))
+        answer = self.fake.last("answerCallbackQuery")
+        self.assertIn("kedaluwarsa", answer["text"])
 
     async def test_expired_token_callback(self) -> None:
         await self.feed(self.callback_update("copy:tidakada"))
