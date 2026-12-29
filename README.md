@@ -1,0 +1,242 @@
+# nib-pdf-telegram-bot
+
+Bot Telegram **publik** yang mengubah dokumen **PDF NIB (Nomor Induk Berusaha) OSS**
+menjadi gambar **JPEG 300 DPI** lengkap dengan **caption data terstruktur** dalam
+satu pesan — 100% tombol inline, tanpa perintah slash, tanpa AI, tanpa API
+eksternal apa pun. Dirancang untuk berjalan langsung di **Android Termux**
+(RAM kecil, koneksi seluler yang naik-turun).
+
+```
+Nama Perusahaan | PT CONTOH JAYA
+Alamat Kantor | Jl. Contoh Raya No. 12, Jakarta Pusat 10310
+Nomor Telepon | 021-1234567
+Email | admin@contoh.co.id
+NOMOR INDUK BERUSAHA (NIB) 1234567890123
+```
+
+## Fitur
+
+- **Konversi lokal 300 DPI** memakai `pdf2image` + `poppler` (ringan di Termux),
+  otomatis fallback ke `PyMuPDF` (`fitz`) bila poppler tidak ada.
+- **Ekstraksi teks deterministik** dengan `pypdf` (fallback `pdfplumber`/`fitz`),
+  lalu diurai oleh parser regex khusus layout NIB OSS — tanpa AI.
+- **Caption lima field**: Nama Perusahaan, Alamat Kantor, Nomor Telepon, Email,
+  dan NIB 13 digit. Field yang tidak ditemukan ditulis `-`.
+- **Anti-spam publik**: `asyncio.Semaphore(2)` untuk antrean global, batas job
+  per user, dan rate-limit 8 file/menit per user. Request yang menunggu
+  **ditahan**, bukan digagalkan.
+- **UI 100% tombol**: menu utama, panduan, status server real-time (antrean, RAM,
+  uptime, mesin render), serta tombol **Salin Teks Data**, **Unduh JPEG Asli (HD)**,
+  dan **Menu Utama** di setiap hasil.
+- **Tanpa menu slash**: `set_my_commands([])` dipanggil saat startup, jadi chat
+  bersih tanpa daftar perintah.
+- **Hemat RAM**: satu PDF diproses pada satu waktu per user, gambar/dokumen
+  ditutup eksplisit, `gc.collect()` setelah setiap file, dan file sementara
+  dihapus otomatis setelah 15 menit.
+- **Tahan putus-nyambung**: long polling aiogram + `start.sh` yang menjalankan
+  ulang bot otomatis (loop `while true` + `sleep 5`).
+
+## Struktur proyek
+
+```
+nib-pdf-telegram-bot/
+├── bot.py                  # handler aiogram v3, antrean, rate-limit, cleanup
+├── config.py               # token, DPI, batas caption, TTL file sementara
+├── keyboards/
+│   └── inline.py           # semua layout InlineKeyboardMarkup
+├── parser/
+│   └── nib_parser.py       # parser regex + penyusun caption
+├── services/
+│   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
+├── tests/                  # 36 uji: parser, pipeline PDF, alur bot (fake API)
+├── start.sh                # wake-lock, bersihkan temp, auto-restart
+├── requirements.txt
+├── .env.example
+└── README.md
+```
+
+## Instalasi di Termux
+
+```bash
+pkg update && pkg upgrade -y
+pkg install python poppler libjpeg-turbo git -y
+
+git clone https://github.com/EXELYN404/nib-pdf-telegram-bot.git
+cd nib-pdf-telegram-bot
+
+pip install -r requirements.txt
+
+chmod +x start.sh
+./start.sh
+```
+
+Catatan Termux:
+
+- `poppler` menyediakan `pdftoppm` yang dipakai `pdf2image`. Tanpa poppler, bot
+  memakai `PyMuPDF` jika terpasang (`pip install PyMuPDF`).
+- Bila `Pillow` gagal dikompilasi, pakai paket siap-pakai:
+  `pkg install python-pillow`, atau tambah `pkg install libjpeg-turbo libpng`.
+- `termux-wake-lock` sudah tersedia dari paket dasar Termux. Kalau tidak ada,
+  `start.sh` hanya menampilkan peringatan dan bot tetap jalan.
+
+## Mengatur token
+
+Token **tidak** disimpan di repo ini (repo publik, token akan dicuri dalam
+hitungan menit). Isi token dari [@BotFather](https://t.me/BotFather) dengan
+salah satu cara:
+
+1. **Lewat `.env`** (disarankan, tidak ikut ter-commit):
+   ```bash
+   cp .env.example .env
+   nano .env      # tulis: BOT_TOKEN="123456:ABC..."
+   ```
+2. **Variabel environment** sebelum menjalankan:
+   ```bash
+   BOT_TOKEN="123456:ABC..." ./start.sh
+   ```
+3. **Langsung di `config.py`** (hanya untuk percobaan lokal, jangan di-commit):
+   ```python
+   BOT_TOKEN = "123456:ABC..."
+   ```
+
+`start.sh` memuat `.env` otomatis, dan `config.py` juga membacanya lewat
+`python-dotenv`, jadi cukup salah satu cara di atas.
+
+> **Jangan pernah** meng-commit token asli. `.env` sudah masuk `.gitignore`.
+> Kalau token bocor, buka @BotFather → `/revoke` → buat token baru.
+
+## Menjalankan
+
+```bash
+./start.sh
+```
+
+Isi `start.sh`:
+
+1. `termux-wake-lock` agar Android tidak mematikan proses saat layar mati.
+2. Menghapus seluruh isi `temp/`.
+3. Menjalankan `python bot.py` di dalam loop; kalau bot mati (jaringan putus,
+   sinyal hilang), bot otomatis dinyalakan lagi setelah 5 detik.
+4. `Ctrl+C` menghentikan loop dengan rapi.
+
+Menjalankan tanpa auto-restart (misalnya untuk debug):
+
+```bash
+python bot.py
+```
+
+## Cara pakai (sisi pengguna)
+
+1. Buka bot, tekan **Start** sekali saja.
+2. Langsung kirim satu atau banyak file PDF NIB (batch) — tanpa perlu klik menu.
+3. Bot menampilkan `⏳ Memproses dokumen NIB...`, lalu menghapusnya setelah hasil
+   terkirim.
+4. Hasil: **foto JPEG 300 DPI** + caption lima field + tiga tombol:
+   - **📋 Salin Teks Data** — pesan teks bersih siap disalin sekali ketuk.
+   - **🖼️ Unduh JPEG Asli (HD)** — file JPEG 300 DPI dikirim sebagai *document*
+     (tanpa kompresi Telegram).
+   - **🏠 Menu Utama** — kembali ke dashboard.
+5. PDF lebih dari satu halaman: halaman 1 memakai caption NIB lengkap, halaman
+   berikutnya memakai caption `Halaman n - NIB xxxxxxxxxxxxx`.
+
+File non-PDF langsung mendapat peringatan ramah + tombol **🏠 Menu Utama**.
+File di atas 20 MB (batas unduh Bot API) juga ditolak dengan pesan jelas.
+
+## Menu & tombol
+
+| Menu | Tombol |
+|---|---|
+| Home | `📄 Mulai Convert PDF NIB`, `📖 Cara Penggunaan`, `📊 Status Server` |
+| Panduan / Convert | `🔙 Kembali` |
+| Status Server | `🔄 Refresh`, `🔙 Kembali` |
+| Hasil konversi | `📋 Salin Teks Data`, `🖼️ Unduh JPEG Asli (HD)`, `🏠 Menu Utama` |
+| Pesan data | `🗑️ Tutup` |
+
+Semua navigasi memakai `edit_text`, sehingga chat tidak dipenuhi pesan baru.
+Pesan foto tidak bisa diedit menjadi teks, jadi bot menghapus foto lalu
+mengirim dashboard baru.
+
+## Cara kerja parser (tanpa AI)
+
+`parser/nib_parser.py` mencari **semua label** (`Nama Pelaku Usaha`,
+`Nama Perusahaan`, `Alamat Kantor`, `Kode Pos`, `No. Telepon`/`Nomor Telepon`,
+`Email`, `NOMOR INDUK BERUSAHA (NIB)`) lalu mengambil teks **di antara label
+tersebut dan label berikutnya**. Pendekatan ini menangani:
+
+- layout sejajar: `Nama Pelaku Usaha : PT CONTOH JAYA`
+- layout bertumpuk: label di satu baris, nilai di baris berikutnya
+- PDF yang menggabungkan beberapa kolom jadi satu baris panjang
+
+Detail lain:
+
+- `Kode Pos` dianggap bagian dari alamat, bukan field terpisah.
+- Baris alamat digabung menjadi satu paragraf dengan koma yang rapi.
+- NIB dicari 13 digit; bila PDF menulis `1234 5678 9012 3`, spasi dihapus.
+- Jika caption melebihi 1.000 karakter, hanya **Alamat Kantor** yang dipotong
+  dengan `...` sampai total aman (batas keras Telegram 1.024 karakter).
+
+## Konfigurasi
+
+Semua di `config.py`:
+
+| Variabel | Default | Arti |
+|---|---|---|
+| `BOT_TOKEN` | token di file | Token BotFather |
+| `MAX_CONCURRENT_JOBS` | `2` | Ukuran `asyncio.Semaphore` global |
+| `PER_USER_JOBS` | `5` | Maksimal job menunggu per user |
+| `PER_USER_FILES_PER_WINDOW` | `8` | Maksimal file per user per jendela |
+| `RATE_WINDOW_SECONDS` | `60` | Panjang jendela rate-limit |
+| `RENDER_DPI` | `300` | DPI render JPEG |
+| `JPEG_QUALITY` | `100` | Kualitas JPEG |
+| `MAX_PAGES` | `10` | Batas halaman per PDF (hemat RAM) |
+| `MAX_PDF_BYTES` | `20 MB` | Batas unduh Bot API |
+| `CAPTION_SOFT_LIMIT` | `1000` | Ambang pemotongan alamat |
+| `TEMP_TTL_SECONDS` | `900` | Umur file sementara (15 menit) |
+
+## Status server
+
+Tombol **📊 Status Server** menampilkan antrean aktif (`x/2`), jumlah yang
+menunggu, RAM proses dan RAM sistem (psutil), uptime, mesin render yang dipakai
+(poppler/PyMuPDF), total konversi, jumlah pengguna, serta ukuran file sementara.
+
+## Troubleshooting
+
+| Gejala | Penyebab & solusi |
+|---|---|
+| `poppler` tidak ditemukan | `pkg install poppler`, atau `pip install PyMuPDF` untuk fallback |
+| Bot diam saja | Token salah/kosong. Cek `config.py`/`.env`, pastikan tidak ada spasi |
+| `Unauthorized` | Token sudah di-revoke BotFather; buat token baru |
+| PDF hasilnya kosong | PDF hasil scan (gambar) tidak punya teks; caption akan berisi `-` |
+| RAM penuh | Turunkan `MAX_PAGES`, biarkan `MAX_CONCURRENT_JOBS=2`, cek `temp/` |
+| Bot mati saat layar mati | Jalankan lewat `./start.sh`; izinkan Termux di pengaturan baterai |
+| `File terlalu besar` | Bot API membatasi unduhan 20 MB; kompres PDF dulu |
+
+## Pengujian
+
+```bash
+python -m unittest discover -s tests -t .
+```
+
+36 uji tanpa jaringan:
+
+- `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
+  variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.
+- `tests/test_pdf_pipeline.py` — PDF asli dibuat dengan PyMuPDF, dirender,
+  dicek ukuran 2480 px (A4 @ 300 DPI) dan DPI 300, lalu diurai.
+- `tests/test_bot_flow.py` — server Bot API **tiruan** lokal: `/start`, menu,
+  status, kirim PDF, caption + 3 tombol, hapus status, salin teks, unduh HD,
+  menu dari pesan foto, file non-PDF, token kedaluwarsa.
+- `tests/test_bot_helpers.py` — keyboard, rate-limit, pembersihan `temp/`.
+
+## Keamanan
+
+- Repo ini **publik** dan **tidak menyimpan token**. Simpan token hanya di
+  `.env` (sudah di-`.gitignore`) atau variabel environment.
+- Jangan menempel token ke issue, screenshot, atau commit. Kalau bocor, buka
+  BotFather → `/revoke` → buat token baru.
+- Bot ini publik: siapa pun bisa memakai. Antrean dan rate-limit melindungi RAM,
+  tetapi tetap pantau penggunaan bila dijalankan di HP pribadi.
+
+## Lisensi
+
+MIT — bebas dipakai dan dimodifikasi.

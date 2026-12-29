@@ -1,0 +1,605 @@
+"""Bot Telegram publik: PDF NIB -> JPEG 300 DPI + caption data terstruktur.
+
+- aiogram v3, long polling
+- 100% tombol inline (tanpa perintah slash)
+- antrean asyncio.Semaphore(2) + rate-limit ringan per user
+- semua proses lokal: tanpa AI, tanpa API eksternal
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import gc
+import importlib.util
+import logging
+import shutil
+import time
+import uuid
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import psutil
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.enums import ChatAction, ParseMode
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import CommandStart
+from aiogram.types import CallbackQuery, ErrorEvent, FSInputFile, Message
+
+import config
+from keyboards import inline as kb
+from parser.nib_parser import (
+    NIBData,
+    build_caption,
+    build_data_text,
+    caption_for_page,
+)
+from services.pdf_converter import (
+    ConversionError,
+    convert_pdf,
+    human_size,
+    safe_filename,
+)
+
+log = logging.getLogger("nib-bot")
+
+router = Router()
+
+SEMAPHORE = asyncio.Semaphore(config.MAX_CONCURRENT_JOBS)
+USER_LOCKS: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+RATE: dict[int, deque[float]] = defaultdict(deque)
+USER_PENDING: dict[int, int] = defaultdict(int)
+ARTIFACTS: dict[str, "Artifact"] = {}
+START_TIME = time.monotonic()
+
+
+@dataclass
+class Stats:
+    active: int = 0
+    waiting: int = 0
+    conversions: int = 0
+    failures: int = 0
+    users: set[int] = field(default_factory=set)
+
+
+STATS = Stats()
+
+
+@dataclass
+class Artifact:
+    path: Path
+    data_text: str
+    nib: str
+    created: float
+    user_id: int
+
+
+# ---------------------------------------------------------------------------
+# Teks statis
+# ---------------------------------------------------------------------------
+HOME_TEXT = (
+    "<b>🏠 Menu Utama</b>\n\n"
+    "Bot publik pengonversi <b>PDF NIB (OSS)</b> menjadi gambar "
+    "<b>JPEG 300 DPI</b> lengkap dengan data terstruktur di bawah gambar.\n\n"
+    "Semua proses berjalan lokal tanpa AI. Pilih menu di bawah, atau "
+    "langsung kirim file PDF NIB Anda sekarang 👇"
+)
+
+CONVERT_TEXT = (
+    "<b>📄 Mulai Convert PDF NIB</b>\n\n"
+    "1. Ketuk ikon lampiran 📎 lalu pilih <b>Dokumen</b>.\n"
+    "2. Pilih satu atau beberapa file <b>.pdf</b> sekaligus (batch).\n"
+    "3. Bot mengirim foto JPEG 300 DPI + caption data NIB.\n\n"
+    "Setiap file diproses berurutan agar RAM server tetap aman. "
+    "Anda tidak perlu menekan tombol apa pun — cukup kirim PDF-nya."
+)
+
+GUIDE_TEXT = (
+    "<b>📖 Cara Penggunaan</b>\n\n"
+    "1. Kirim file PDF NIB dari OSS ke chat ini (bisa banyak sekaligus).\n"
+    "2. Tunggu status <i>Memproses dokumen NIB…</i>.\n"
+    "3. Hasil berupa <b>foto JPEG 300 DPI</b> dengan caption:\n"
+    "<blockquote>Nama Perusahaan | PT CONTOH JAYA\n"
+    "Alamat Kantor | Jl. Contoh No. 1, Jakarta Selatan, Kode Pos 12345\n"
+    "Nomor Telepon | 021-1234567\n"
+    "Email | admin@contoh.co.id\n"
+    "NOMOR INDUK BERUSAHA (NIB) 1234567890123</blockquote>\n"
+    "4. Gunakan tombol di bawah foto:\n"
+    "• <b>📋 Salin Teks Data</b> — data bersih siap copy.\n"
+    "• <b>🖼️ Unduh JPEG Asli (HD)</b> — file 300 DPI tanpa kompresi.\n"
+    "• <b>🏠 Menu Utama</b> — kembali ke dashboard.\n\n"
+    "Field yang tidak ada di PDF akan ditulis <code>-</code>. "
+    "Halaman 2 dan seterusnya dikirim dengan caption "
+    "<code>Halaman n - NIB …</code>."
+)
+
+PROCESSING_TEXT = "⏳ Memproses dokumen NIB..."
+ERROR_TEXT = (
+    "⚠️ <b>Terjadi kesalahan</b>\n\n"
+    "Silakan coba lagi beberapa saat. Jika terus berulang, kirim PDF "
+    "yang lebih kecil atau hubungi admin."
+)
+NOT_PDF_TEXT = (
+    "⚠️ <b>File bukan PDF</b>\n\n"
+    "Kirim dokumen <b>.pdf</b> NIB dari OSS. File lain tidak dapat "
+    "diproses."
+)
+TOO_BIG_TEXT = (
+    "⚠️ <b>File terlalu besar</b>\n\n"
+    "Batas unduhan Bot API adalah 20 MB. Kirim PDF NIB yang lebih kecil."
+)
+RATE_TEXT = (
+    "⏳ <b>Terlalu banyak permintaan</b>\n\n"
+    "Tunggu sekitar satu menit lalu kirim PDF lagi, ya."
+)
+HINT_TEXT = (
+    "ℹ️ <b>Kirim file PDF NIB</b>\n\n"
+    "Bot ini hanya memproses dokumen PDF. Ketuk ikon lampiran 📎 lalu "
+    "pilih <b>Dokumen</b>, atau buka menu utama."
+)
+EXPIRED_TEXT = (
+    "⌛ <b>Data sudah kedaluwarsa</b>\n\n"
+    "File sementara hanya disimpan 15 menit. Kirim ulang PDF NIB untuk "
+    "mendapatkan tombol baru."
+)
+
+
+# ---------------------------------------------------------------------------
+# Helper
+# ---------------------------------------------------------------------------
+def format_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    if days:
+        return f"{days}h {hours}j {minutes}m"
+    if hours:
+        return f"{hours}j {minutes}m"
+    if minutes:
+        return f"{minutes}m {seconds}s"
+    return f"{seconds}s"
+
+
+def module_available(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def render_engine() -> str:
+    if shutil.which("pdftoppm"):
+        return "poppler (pdf2image)"
+    if module_available("pymupdf") or module_available("fitz"):
+        return "PyMuPDF (fallback)"
+    return "❌ tidak tersedia"
+
+
+def temp_usage() -> tuple[int, int]:
+    files = 0
+    size = 0
+    for path in config.TEMP_DIR.rglob("*"):
+        if path.is_file():
+            files += 1
+            with contextlib.suppress(OSError):
+                size += path.stat().st_size
+    return files, size
+
+
+def build_status_text() -> str:
+    process = psutil.Process()
+    rss = process.memory_info().rss
+    vm = psutil.virtual_memory()
+    files, size = temp_usage()
+    uptime = format_duration(time.monotonic() - START_TIME)
+    ready = "✅ Siap" if render_engine() != "❌ tidak tersedia" else "⚠️ Perlu poppler"
+    return (
+        "<b>📊 Status Server</b>\n\n"
+        f"<b>Antrean aktif</b>: {STATS.active}/{config.MAX_CONCURRENT_JOBS}\n"
+        f"<b>Menunggu</b>: {STATS.waiting}\n"
+        f"<b>RAM proses</b>: {rss / 1024 / 1024:.1f} MB ({process.memory_percent():.0f}%)\n"
+        f"<b>RAM sistem</b>: {vm.used / 1024**3:.1f}/{vm.total / 1024**3:.1f} GB "
+        f"({vm.percent:.0f}%)\n"
+        f"<b>Uptime</b>: {uptime}\n"
+        f"<b>Mesin render</b>: {render_engine()}\n"
+        f"<b>Total konversi</b>: {STATS.conversions}\n"
+        f"<b>Gagal</b>: {STATS.failures}\n"
+        f"<b>Pengguna dilayani</b>: {len(STATS.users)}\n"
+        f"<b>File sementara</b>: {files} ({human_size(size)})\n\n"
+        f"<b>Status</b>: {ready}"
+    )
+
+
+def rate_limit_ok(user_id: int) -> bool:
+    now = time.monotonic()
+    bucket = RATE[user_id]
+    while bucket and now - bucket[0] > config.RATE_WINDOW_SECONDS:
+        bucket.popleft()
+    if len(bucket) >= config.PER_USER_FILES_PER_WINDOW:
+        return False
+    bucket.append(now)
+    return True
+
+
+def cleanup_temp(force: bool = False) -> tuple[int, int]:
+    """Hapus file sementara lebih tua dari TTL. Kembalikan (jumlah, byte)."""
+    now = time.time()
+    removed = 0
+    freed = 0
+    for path in config.TEMP_DIR.rglob("*"):
+        try:
+            if not path.is_file():
+                continue
+            if force or now - path.stat().st_mtime > config.TEMP_TTL_SECONDS:
+                size = path.stat().st_size
+                path.unlink()
+                removed += 1
+                freed += size
+        except OSError:
+            continue
+    for directory in sorted(config.TEMP_DIR.glob("*"), reverse=True):
+        if directory.is_dir():
+            with contextlib.suppress(OSError):
+                directory.rmdir()
+    for token in [
+        token
+        for token, artifact in ARTIFACTS.items()
+        if now - artifact.created > config.TEMP_TTL_SECONDS or not artifact.path.exists()
+    ]:
+        ARTIFACTS.pop(token, None)
+    return removed, freed
+
+
+async def cleanup_loop() -> None:
+    while True:
+        await asyncio.sleep(config.CLEANUP_INTERVAL_SECONDS)
+        removed, freed = cleanup_temp()
+        if removed:
+            log.info("bersih-bersih: %s file (%s) dihapus", removed, human_size(freed))
+
+
+def looks_like_pdf(name: str | None, mime: str | None) -> bool:
+    name = (name or "").lower()
+    mime = (mime or "").lower()
+    return name.endswith(".pdf") or mime in {"application/pdf", "application/x-pdf"}
+
+
+def chat_id_of(callback: CallbackQuery) -> int:
+    if callback.message is not None:
+        return callback.message.chat.id
+    return callback.from_user.id
+
+
+async def render_menu(
+    callback: CallbackQuery,
+    text: str,
+    markup,
+) -> None:
+    """Tampilkan menu dengan mengedit pesan agar chat tidak menumpuk."""
+    message = callback.message
+    if message is not None:
+        try:
+            await message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+            return
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc):
+                return
+            log.debug("edit_text ditolak: %s", exc)
+        except Exception as exc:  # pesan foto tidak bisa diedit menjadi teks
+            log.debug("edit_text gagal: %s", exc)
+        with contextlib.suppress(Exception):
+            await message.delete()
+    with contextlib.suppress(Exception):
+        await callback.bot.send_message(
+            chat_id_of(callback), text, reply_markup=markup, parse_mode=ParseMode.HTML
+        )
+
+
+async def send_page(bot: Bot, chat_id: int, path: Path, caption: str, markup=None) -> None:
+    try:
+        await bot.send_photo(chat_id, FSInputFile(path), caption=caption, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        # Telegram menolak foto >10 MB atau dimensi ekstrem; kirim sebagai dokumen.
+        log.warning("send_photo ditolak (%s), mengirim sebagai dokumen", exc)
+        await bot.send_document(chat_id, FSInputFile(path), caption=caption, reply_markup=markup)
+
+
+async def send_results(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    result,
+) -> None:
+    data: NIBData = result.data
+    caption = build_caption(
+        data,
+        soft_limit=config.CAPTION_SOFT_LIMIT,
+        hard_limit=config.CAPTION_HARD_LIMIT,
+    )
+    token = uuid.uuid4().hex[:12]
+    ARTIFACTS[token] = Artifact(
+        path=result.pages[0],
+        data_text=build_data_text(data),
+        nib=data.nib,
+        created=time.time(),
+        user_id=user_id,
+    )
+
+    await send_page(bot, chat_id, result.pages[0], caption, kb.result_kb(token))
+    for number, page in enumerate(result.pages[1:], start=2):
+        await send_page(bot, chat_id, page, caption_for_page(number, data.nib))
+    if result.page_count > len(result.pages):
+        await bot.send_message(
+            chat_id,
+            f"ℹ️ PDF memiliki {result.page_count} halaman; "
+            f"{len(result.pages)} halaman pertama diproses agar RAM aman.",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Handler: /start sebagai pemicu awal saja
+# ---------------------------------------------------------------------------
+@router.message(CommandStart())
+async def on_start(message: Message) -> None:
+    await message.answer(HOME_TEXT, reply_markup=kb.main_menu_kb(), parse_mode=ParseMode.HTML)
+
+
+# ---------------------------------------------------------------------------
+# Handler: navigasi tombol inline
+# ---------------------------------------------------------------------------
+@router.callback_query(F.data == kb.HOME)
+async def on_home(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await render_menu(callback, HOME_TEXT, kb.main_menu_kb())
+
+
+@router.callback_query(F.data == kb.CONVERT)
+async def on_convert(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await render_menu(callback, CONVERT_TEXT, kb.back_kb())
+
+
+@router.callback_query(F.data == kb.GUIDE)
+async def on_guide(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await render_menu(callback, GUIDE_TEXT, kb.back_kb())
+
+
+@router.callback_query(F.data == kb.STATUS)
+async def on_status(callback: CallbackQuery) -> None:
+    await callback.answer("Memuat status...")
+    await render_menu(callback, build_status_text(), kb.status_kb())
+
+
+@router.callback_query(F.data == kb.REFRESH)
+async def on_refresh(callback: CallbackQuery) -> None:
+    await callback.answer("Status diperbarui")
+    await render_menu(callback, build_status_text(), kb.status_kb())
+
+
+@router.callback_query(F.data == kb.CLOSE)
+async def on_close(callback: CallbackQuery) -> None:
+    await callback.answer()
+    if callback.message is not None:
+        with contextlib.suppress(Exception):
+            await callback.message.delete()
+
+
+@router.callback_query(F.data.startswith(kb.COPY_PREFIX))
+async def on_copy_text(callback: CallbackQuery) -> None:
+    await callback.answer()
+    token = (callback.data or "").removeprefix(kb.COPY_PREFIX)
+    artifact = ARTIFACTS.get(token)
+    chat_id = chat_id_of(callback)
+    if artifact is None or not artifact.path.exists():
+        await callback.bot.send_message(
+            chat_id, EXPIRED_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML
+        )
+        return
+    await callback.bot.send_message(chat_id, artifact.data_text, reply_markup=kb.copy_text_kb())
+
+
+@router.callback_query(F.data.startswith(kb.HD_PREFIX))
+async def on_download_hd(callback: CallbackQuery) -> None:
+    token = (callback.data or "").removeprefix(kb.HD_PREFIX)
+    artifact = ARTIFACTS.get(token)
+    chat_id = chat_id_of(callback)
+    if artifact is None or not artifact.path.exists():
+        await callback.answer("File sudah kedaluwarsa", show_alert=True)
+        await callback.bot.send_message(
+            chat_id, EXPIRED_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML
+        )
+        return
+    await callback.answer("Mengirim file...")
+    await callback.bot.send_document(
+        chat_id,
+        FSInputFile(artifact.path),
+        caption=f"JPEG 300 DPI tanpa kompresi — NIB {artifact.nib}",
+        reply_markup=kb.home_only_kb(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Handler: dokumen PDF
+# ---------------------------------------------------------------------------
+async def process_document(
+    bot: Bot,
+    message: Message,
+    status_message: Message,
+    job_dir: Path,
+    pdf_path: Path,
+    file_name: str,
+) -> None:
+    await bot.send_chat_action(message.chat.id, ChatAction.UPLOAD_PHOTO)
+    result = await asyncio.to_thread(
+        convert_pdf,
+        pdf_path,
+        job_dir,
+        config.RENDER_DPI,
+        config.JPEG_QUALITY,
+        config.MAX_PAGES,
+        file_name,
+    )
+    await send_results(bot, message.chat.id, message.from_user.id, result)
+    STATS.conversions += 1
+    STATS.users.add(message.from_user.id)
+    log.info(
+        "konversi selesai: %s (%s halaman, %s)",
+        file_name,
+        result.page_count,
+        result.engine,
+    )
+    with contextlib.suppress(Exception):
+        await status_message.delete()
+
+
+@router.message(F.document)
+async def on_document(message: Message, bot: Bot) -> None:
+    document = message.document
+    if document is None or message.from_user is None:
+        return
+
+    file_name = document.file_name or "dokumen.pdf"
+    if not looks_like_pdf(document.file_name, document.mime_type):
+        await message.reply(NOT_PDF_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+        return
+
+    if document.file_size and document.file_size > config.MAX_PDF_BYTES:
+        await message.reply(TOO_BIG_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+        return
+
+    user_id = message.from_user.id
+    if not rate_limit_ok(user_id):
+        await message.reply(RATE_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+        return
+    if USER_PENDING[user_id] >= config.PER_USER_JOBS:
+        await message.reply(RATE_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+        return
+
+    status_message = await message.reply(PROCESSING_TEXT)
+    USER_PENDING[user_id] += 1
+    STATS.waiting += 1
+    try:
+        await SEMAPHORE.acquire()
+    except BaseException:
+        STATS.waiting -= 1
+        USER_PENDING[user_id] = max(0, USER_PENDING[user_id] - 1)
+        raise
+    STATS.waiting -= 1
+    STATS.active += 1
+
+    job_dir = config.TEMP_DIR / uuid.uuid4().hex
+    pdf_path = job_dir / f"{safe_filename(file_name)}.pdf"
+    try:
+        async with USER_LOCKS[user_id]:
+            job_dir.mkdir(parents=True, exist_ok=True)
+            await bot.download(document, destination=pdf_path)
+            await process_document(
+                bot, message, status_message, job_dir, pdf_path, file_name
+            )
+    except ConversionError as exc:
+        STATS.failures += 1
+        log.warning("konversi gagal (%s): %s", file_name, exc)
+        with contextlib.suppress(Exception):
+            await status_message.delete()
+        await message.reply(
+            f"⚠️ <b>Gagal memproses PDF</b>\n\n{exc}",
+            reply_markup=kb.home_only_kb(),
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        STATS.failures += 1
+        log.exception("error tak terduga saat memproses %s", file_name)
+        with contextlib.suppress(Exception):
+            await status_message.delete()
+        await message.reply(ERROR_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+    finally:
+        STATS.active -= 1
+        SEMAPHORE.release()
+        USER_PENDING[user_id] = max(0, USER_PENDING[user_id] - 1)
+        with contextlib.suppress(OSError):
+            pdf_path.unlink(missing_ok=True)
+        gc.collect()
+
+
+# ---------------------------------------------------------------------------
+# Handler: pesan lain
+# ---------------------------------------------------------------------------
+@router.message(F.text)
+async def on_text(message: Message) -> None:
+    await message.reply(HINT_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+
+
+@router.message()
+async def on_other(message: Message) -> None:
+    await message.reply(HINT_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+
+
+# ---------------------------------------------------------------------------
+# Error handler global
+# ---------------------------------------------------------------------------
+@router.errors()
+async def on_error(event: ErrorEvent) -> bool:
+    log.error("update gagal diproses", exc_info=event.exception)
+    update = event.update
+    try:
+        if update.callback_query is not None:
+            await update.callback_query.answer(
+                "Terjadi kesalahan. Coba lagi.", show_alert=True
+            )
+        elif update.message is not None:
+            await update.message.answer(
+                ERROR_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML
+            )
+    except Exception:  # pragma: no cover - jangan sampai loop error
+        log.debug("gagal mengirim pesan error ke pengguna")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+async def prepare_bot(bot: Bot) -> None:
+    try:
+        me = await bot.get_me()
+        log.info("terhubung sebagai @%s", me.username)
+    except Exception as exc:
+        log.warning("get_me gagal: %s", exc)
+    try:
+        await bot.set_my_commands([])
+        log.info("menu perintah slash dikosongkan")
+    except Exception as exc:
+        log.warning("set_my_commands gagal: %s", exc)
+
+
+async def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    if not config.BOT_TOKEN or ":" not in config.BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN belum diisi. Edit config.py atau buat file .env.")
+
+    cleanup_temp(force=True)
+    bot = Bot(token=config.BOT_TOKEN)
+    dispatcher = Dispatcher()
+    dispatcher.include_router(router)
+    await prepare_bot(bot)
+
+    cleaner = asyncio.create_task(cleanup_loop())
+    try:
+        await dispatcher.start_polling(
+            bot, allowed_updates=dispatcher.resolve_used_update_types()
+        )
+    finally:
+        cleaner.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await cleaner
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(main())

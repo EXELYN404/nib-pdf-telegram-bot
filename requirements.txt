@@ -1,0 +1,10 @@
+aiogram>=3.0.0
+pdf2image
+pypdf
+Pillow
+python-dotenv
+psutil
+
+# Opsional (fallback render/ekstraksi bila poppler tidak tersedia):
+# PyMuPDF
+# pdfplumber

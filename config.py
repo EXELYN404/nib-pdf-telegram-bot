@@ -1,0 +1,53 @@
+"""Konfigurasi terpusat untuk bot NIB PDF -> JPEG.
+
+Token dibaca dari .env lebih dulu. Kalau .env belum dibuat, nilai default di
+bawah ini yang dipakai supaya bot langsung bisa jalan setelah token diisi.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+# Token TIDAK disimpan di repo publik. Isi lewat .env (disarankan) atau
+# variabel environment: BOT_TOKEN="123456:ABC..." ./start.sh
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+
+# ---------------------------------------------------------------------------
+# Folder kerja
+# ---------------------------------------------------------------------------
+TEMP_DIR = BASE_DIR / "temp"
+TEMP_DIR.mkdir(parents=True, exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# Antrean & anti-spam publik
+# ---------------------------------------------------------------------------
+MAX_CONCURRENT_JOBS = 2          # asyncio.Semaphore(2) -> RAM HP tetap aman
+PER_USER_JOBS = 5                # job per user dalam satu jendela waktu
+RATE_WINDOW_SECONDS = 60         # panjang jendela rate-limit
+PER_USER_FILES_PER_WINDOW = 8    # maksimal file PDF per user per jendela
+
+# ---------------------------------------------------------------------------
+# Konversi PDF
+# ---------------------------------------------------------------------------
+RENDER_DPI = 300
+JPEG_QUALITY = 100
+MAX_PAGES = 10                   # batas halaman per PDF (RAM Termux)
+MAX_PDF_BYTES = 20 * 1024 * 1024  # batas unduh file Bot API
+
+# ---------------------------------------------------------------------------
+# Caption Telegram
+# ---------------------------------------------------------------------------
+CAPTION_HARD_LIMIT = 1024
+CAPTION_SOFT_LIMIT = 1000
+
+# ---------------------------------------------------------------------------
+# File sementara
+# ---------------------------------------------------------------------------
+TEMP_TTL_SECONDS = 15 * 60
+CLEANUP_INTERVAL_SECONDS = 60
