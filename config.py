@@ -39,6 +39,13 @@ DUPLICATE_WINDOW_SECONDS = 60 * 60   # PDF sama dianggap duplikat selama 1 jam
 DUPLICATE_CONFIRM_TTL = 10 * 60      # tombol Lanjut/Batal berlaku 10 menit
 
 # ---------------------------------------------------------------------------
+# Cek keaslian NIB (mode verifikasi)
+# ---------------------------------------------------------------------------
+VERIFY_MODE_TTL = 10 * 60        # jendela "kirim PDF untuk dicek"
+VERIFY_JOB_TTL = 15 * 60         # masa simpan PDF hasil verifikasi
+OSS_CHECK_URL = "https://oss.go.id/id/pencarian-nib"
+
+# ---------------------------------------------------------------------------
 # Konversi PDF
 # ---------------------------------------------------------------------------
 RENDER_DPI = 300

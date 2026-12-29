@@ -31,10 +31,16 @@ class KeyboardTest(unittest.TestCase):
         markup = bot.kb.main_menu_kb()
         self.assertEqual(
             self._labels(markup),
-            ["📄 Mulai Convert PDF NIB", "📖 Cara Penggunaan", "📊 Status Server"],
+            [
+                "📄 Mulai Convert PDF NIB",
+                "🔎 Cek Keaslian NIB",
+                "📖 Cara Penggunaan",
+                "📊 Status Server",
+            ],
         )
         self.assertEqual(
-            self._callbacks(markup), ["menu:convert", "menu:guide", "menu:status"]
+            self._callbacks(markup),
+            ["menu:convert", "menu:verify", "menu:guide", "menu:status"],
         )
 
     def test_status_buttons(self):

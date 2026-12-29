@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import html
 import importlib.util
 import logging
 import shutil
@@ -38,11 +39,14 @@ from parser.nib_parser import (
     NIBData,
     build_caption,
     build_data_text,
+    parse_nib_text,
 )
+from services.authenticity import NibHistory, analyze, read_pdf_metadata
 from services.duplicates import DuplicateTracker, SeenDocument, file_digest
 from services.pdf_converter import (
     ConversionError,
     convert_pdf,
+    extract_pdf_text,
     human_size,
     safe_filename,
 )
@@ -58,6 +62,9 @@ USER_PENDING: dict[int, int] = defaultdict(int)
 ARTIFACTS: dict[str, "Artifact"] = {}
 DUPLICATES = DuplicateTracker(config.DUPLICATE_WINDOW_SECONDS)
 PENDING: dict[str, "PendingJob"] = {}
+VMODE: dict[int, float] = {}
+VJOBS: dict[str, "VerifyJob"] = {}
+NAME_HISTORY = NibHistory()
 START_TIME = time.monotonic()
 
 
@@ -68,6 +75,7 @@ class Stats:
     conversions: int = 0
     failures: int = 0
     duplicates: int = 0
+    verifications: int = 0
     users: set[int] = field(default_factory=set)
 
 
@@ -94,6 +102,21 @@ class PendingJob:
     pdf_path: Path
     file_name: str
     digest: str
+    created: float
+
+
+@dataclass
+class VerifyJob:
+    """PDF yang sudah dicek; disimpan agar bisa dikonversi dari laporan."""
+
+    token: str
+    user_id: int
+    chat_id: int
+    job_dir: Path
+    pdf_path: Path
+    file_name: str
+    digest: str
+    report_text: str
     created: float
 
 
@@ -176,6 +199,34 @@ DUPLICATE_TEXT = (
 DUPLICATE_CANCELLED_TEXT = (
     "❌ <b>Konversi dibatalkan</b>\n\n"
     "PDF ini tidak diproses ulang. Kirim PDF lain kapan saja."
+)
+VERIFY_TEXT = (
+    "<b>🔎 Cek Keaslian NIB</b>\n\n"
+    "Mode ini memeriksa apakah PDF NIB <b>sesuai format dokumen OSS</b>, "
+    "tanpa AI dan tanpa model apa pun. Yang dicek:\n"
+    "• NIB 13 digit dan konsistensi NIB di seluruh dokumen\n"
+    "• Penanda dokumen OSS (BKPM, Cipta Kerja, KBLI, skala usaha, dll.)\n"
+    "• Kelengkapan lima field, provinsi, kode pos, telepon, email\n"
+    "• Placeholder seperti CONTOH/DRAFT dan riwayat NIB dengan nama berbeda\n\n"
+    "Hasilnya <b>bukan bukti registrasi</b> di OSS. Verifikasi resmi tetap "
+    "di oss.go.id (tombol tersedia di laporan).\n\n"
+    "Tekan tombol di bawah, lalu kirim satu PDF NIB."
+)
+VERIFY_ARMED_TEXT = (
+    "<b>📥 Menunggu PDF NIB</b>\n\n"
+    "Kirim file <b>.pdf</b> sekarang. Mode ini aktif 10 menit dan hanya "
+    "untuk satu PDF; setelah laporan keluar, PDF berikutnya kembali "
+    "dikonversi seperti biasa."
+)
+VERIFY_EXPIRED_TEXT = (
+    "⌛ <b>Data verifikasi kedaluwarsa</b>\n\n"
+    "PDF sementara hanya disimpan 15 menit. Kirim ulang PDF lewat menu "
+    "<b>🔎 Cek Keaslian NIB</b>."
+)
+VERIFY_SCAN_TEXT = (
+    "❔ <b>Tidak bisa dinilai</b>\n\n"
+    "PDF ini tidak punya lapisan teks (hasil scan/foto), jadi tidak ada "
+    "yang bisa diperiksa. Kirim PDF asli unduhan OSS."
 )
 
 
@@ -325,6 +376,7 @@ def build_status_text() -> str:
         f"<b>Total konversi</b>: {STATS.conversions}\n"
         f"<b>Gagal</b>: {STATS.failures}\n"
         f"<b>Duplikat dicegah</b>: {STATS.duplicates}\n"
+        f"<b>Verifikasi NIB</b>: {STATS.verifications}\n"
         f"<b>Pengguna dilayani</b>: {len(STATS.users)}\n"
         f"<b>File sementara</b>: {files} ({human_size(size)})\n\n"
         f"<b>Status</b>: {ready}"
@@ -372,6 +424,13 @@ def cleanup_temp(force: bool = False) -> tuple[int, int]:
         if now - job.created > config.DUPLICATE_CONFIRM_TTL or not job.pdf_path.exists():
             PENDING.pop(token, None)
             shutil.rmtree(job.job_dir, ignore_errors=True)
+    for user_id, expiry in list(VMODE.items()):
+        if expiry <= now:
+            VMODE.pop(user_id, None)
+    for token, vjob in list(VJOBS.items()):
+        if now - vjob.created > config.VERIFY_JOB_TTL or not vjob.pdf_path.exists():
+            VJOBS.pop(token, None)
+            shutil.rmtree(vjob.job_dir, ignore_errors=True)
     return removed, freed
 
 
@@ -643,8 +702,8 @@ def pending_for(user_id: int, digest: str) -> "PendingJob | None":
 
 async def ask_duplicate(
     bot: Bot,
-    message: Message,
-    status_message: Message,
+    chat_id: int,
+    status_message: Message | None,
     user_id: int,
     job_dir: Path,
     pdf_path: Path,
@@ -666,7 +725,7 @@ async def ask_duplicate(
         PENDING[token] = PendingJob(
             token=token,
             user_id=user_id,
-            chat_id=message.chat.id,
+            chat_id=chat_id,
             job_dir=job_dir,
             pdf_path=pdf_path,
             file_name=file_name,
@@ -674,14 +733,101 @@ async def ask_duplicate(
             created=time.time(),
         )
     STATS.duplicates += 1
-    with contextlib.suppress(Exception):
-        await status_message.delete()
+    if status_message is not None:
+        with contextlib.suppress(Exception):
+            await status_message.delete()
     await bot.send_message(
-        message.chat.id,
+        chat_id,
         DUPLICATE_TEXT.format(file_name=file_name, ago=format_ago(previous.age_seconds())),
         reply_markup=kb.duplicate_kb(token),
         parse_mode=ParseMode.HTML,
     )
+
+
+def verify_mode_active(user_id: int) -> bool:
+    expiry = VMODE.get(user_id)
+    if expiry is None:
+        return False
+    if expiry <= time.time():
+        VMODE.pop(user_id, None)
+        return False
+    return True
+
+
+REPORT_ICONS = {"ok": "✅", "warn": "⚠️", "fail": "❌", "info": "ℹ️"}
+
+
+def build_report_html(report) -> str:
+    lines = [
+        "<b>🔎 Hasil Cek NIB</b>",
+        f"Status: <b>{html.escape(report.title)}</b>",
+        f"Skor: <b>{report.score}/100</b>",
+        "",
+    ]
+    lines.extend(
+        f"{REPORT_ICONS.get(check.level, '•')} {html.escape(check.text)}"
+        for check in report.checks
+    )
+    lines.append("")
+    lines.append("Pemeriksaan offline tanpa AI. Verifikasi resmi: oss.go.id")
+    return "\n".join(lines)[:4000]
+
+
+async def run_verification(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    status_message: Message,
+    job_dir: Path,
+    pdf_path: Path,
+    file_name: str,
+    digest: str,
+) -> None:
+    """Analisis keaslian PDF tanpa render JPEG; simpan PDF untuk tombol konversi."""
+    VMODE.pop(user_id, None)
+    await bot.send_chat_action(chat_id, ChatAction.TYPING)
+    try:
+        text = await asyncio.to_thread(extract_pdf_text, pdf_path, config.TEXT_PAGES)
+        data = await asyncio.to_thread(parse_nib_text, text)
+        producer, creator = await asyncio.to_thread(read_pdf_metadata, pdf_path)
+    except Exception:
+        STATS.failures += 1
+        log.exception("verifikasi gagal: %s", file_name)
+        shutil.rmtree(job_dir, ignore_errors=True)
+        with contextlib.suppress(Exception):
+            await status_message.delete()
+        await bot.send_message(
+            chat_id, ERROR_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML
+        )
+        return
+
+    conflict = NAME_HISTORY.conflict(user_id, data.nib, data.nama_perusahaan)
+    report = analyze(text, data, producer, creator, conflict)
+    NAME_HISTORY.remember(user_id, data.nib, data.nama_perusahaan)
+
+    token = uuid.uuid4().hex[:12]
+    VJOBS[token] = VerifyJob(
+        token=token,
+        user_id=user_id,
+        chat_id=chat_id,
+        job_dir=job_dir,
+        pdf_path=pdf_path,
+        file_name=file_name,
+        digest=digest,
+        report_text=report.as_text(),
+        created=time.time(),
+    )
+    STATS.verifications += 1
+    STATS.users.add(user_id)
+    with contextlib.suppress(Exception):
+        await status_message.delete()
+    await bot.send_message(
+        chat_id,
+        build_report_html(report),
+        reply_markup=kb.verify_report_kb(token, config.OSS_CHECK_URL),
+        parse_mode=ParseMode.HTML,
+    )
+    log.info("verifikasi NIB: %s (skor %s, %s)", file_name, report.score, report.verdict)
 
 
 @router.message(F.document)
@@ -724,10 +870,24 @@ async def on_document(message: Message, bot: Bot) -> None:
         await message.reply(ERROR_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
         return
 
+    if verify_mode_active(user_id):
+        await run_verification(
+            bot, message.chat.id, user_id, status_message, job_dir, pdf_path, file_name, digest
+        )
+        return
+
     previous = DUPLICATES.check(user_id, digest)
     if previous is not None:
         await ask_duplicate(
-            bot, message, status_message, user_id, job_dir, pdf_path, file_name, digest, previous
+            bot,
+            message.chat.id,
+            status_message,
+            user_id,
+            job_dir,
+            pdf_path,
+            file_name,
+            digest,
+            previous,
         )
         return
 
@@ -786,6 +946,81 @@ async def on_duplicate_cancel(callback: CallbackQuery) -> None:
                 reply_markup=kb.home_only_kb(),
                 parse_mode=ParseMode.HTML,
             )
+
+
+@router.callback_query(F.data == kb.VERIFY)
+async def on_verify(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await render_menu(callback, VERIFY_TEXT, kb.verify_intro_kb())
+
+
+@router.callback_query(F.data == kb.VERIFY_START)
+async def on_verify_start(callback: CallbackQuery) -> None:
+    VMODE[callback.from_user.id] = time.time() + config.VERIFY_MODE_TTL
+    await callback.answer("Mode verifikasi aktif")
+    await render_menu(callback, VERIFY_ARMED_TEXT, kb.back_kb())
+
+
+@router.callback_query(F.data.startswith(kb.VERIFY_COPY_PREFIX))
+async def on_verify_copy(callback: CallbackQuery) -> None:
+    token = (callback.data or "").removeprefix(kb.VERIFY_COPY_PREFIX)
+    job = VJOBS.get(token)
+    if job is None or job.user_id != callback.from_user.id:
+        await callback.answer("Laporan sudah kedaluwarsa", show_alert=True)
+        return
+    await callback.answer()
+    await callback.bot.send_message(job.chat_id, job.report_text, reply_markup=kb.copy_text_kb())
+
+
+@router.callback_query(F.data.startswith(kb.VERIFY_GO_PREFIX))
+async def on_verify_convert(callback: CallbackQuery) -> None:
+    token = (callback.data or "").removeprefix(kb.VERIFY_GO_PREFIX)
+    job = VJOBS.get(token)
+    if job is None or job.user_id != callback.from_user.id:
+        await callback.answer("Tombol sudah kedaluwarsa", show_alert=True)
+        return
+    if not job.pdf_path.exists():
+        VJOBS.pop(token, None)
+        shutil.rmtree(job.job_dir, ignore_errors=True)
+        await callback.answer("File sementara sudah dihapus", show_alert=True)
+        await callback.bot.send_message(
+            job.chat_id,
+            VERIFY_EXPIRED_TEXT,
+            reply_markup=kb.home_only_kb(),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    VJOBS.pop(token, None)
+    await callback.answer("Mengonversi...")
+    previous = DUPLICATES.check(job.user_id, job.digest)
+    if previous is not None:
+        await ask_duplicate(
+            callback.bot,
+            job.chat_id,
+            None,
+            job.user_id,
+            job.job_dir,
+            job.pdf_path,
+            job.file_name,
+            job.digest,
+            previous,
+        )
+        return
+    status_message = callback.message
+    if status_message is not None:
+        with contextlib.suppress(Exception):
+            await status_message.edit_text(PROCESSING_TEXT)
+    await run_conversion(
+        callback.bot,
+        job.chat_id,
+        job.user_id,
+        status_message,
+        job.job_dir,
+        job.pdf_path,
+        job.file_name,
+        job.digest,
+    )
 
 
 # ---------------------------------------------------------------------------

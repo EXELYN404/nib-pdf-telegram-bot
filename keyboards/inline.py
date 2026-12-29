@@ -14,6 +14,10 @@ COPY_PREFIX = "copy:"
 HD_PREFIX = "hd:"
 DUP_GO_PREFIX = "dup:go:"
 DUP_NO_PREFIX = "dup:no:"
+VERIFY = "menu:verify"
+VERIFY_START = "verify:start"
+VERIFY_GO_PREFIX = "verify:go:"
+VERIFY_COPY_PREFIX = "verify:copy:"
 CLOSE = "ui:close"
 
 
@@ -29,6 +33,7 @@ def _keyboard(*rows: tuple[tuple[str, str], ...]) -> InlineKeyboardMarkup:
 def main_menu_kb() -> InlineKeyboardMarkup:
     return _keyboard(
         (("📄 Mulai Convert PDF NIB", CONVERT),),
+        (("🔎 Cek Keaslian NIB", VERIFY),),
         (("📖 Cara Penggunaan", GUIDE),),
         (("📊 Status Server", STATUS),),
     )
@@ -61,6 +66,33 @@ def duplicate_kb(token: str) -> InlineKeyboardMarkup:
     return _keyboard(
         (("✅ Lanjut Konversi", f"{DUP_GO_PREFIX}{token}"),),
         (("❌ Batal", f"{DUP_NO_PREFIX}{token}"),),
+    )
+
+
+def verify_intro_kb() -> InlineKeyboardMarkup:
+    return _keyboard(
+        (("📄 Kirim PDF untuk Dicek", VERIFY_START),),
+        (("🔙 Kembali", HOME),),
+    )
+
+
+def verify_report_kb(token: str, oss_url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📋 Salin Laporan", callback_data=f"{VERIFY_COPY_PREFIX}{token}"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📄 Konversi PDF Ini ke JPEG",
+                    callback_data=f"{VERIFY_GO_PREFIX}{token}",
+                )
+            ],
+            [InlineKeyboardButton(text="🌐 Cek Resmi di OSS", url=oss_url)],
+            [InlineKeyboardButton(text="🏠 Menu Utama", callback_data=HOME)],
+        ]
     )
 
 

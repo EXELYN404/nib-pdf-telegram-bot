@@ -31,6 +31,11 @@ NOMOR INDUK BERUSAHA (NIB) 1234567890123
   sama dikirim lagi dalam satu jam, bot tidak langsung mengonversi, tapi
   menampilkan peringatan + tombol **Lanjut Konversi** / **Batal**. Ingatan ini
   disimpan di RAM (hilang saat bot restart) dan berlaku per pengguna.
+- **Cek keaslian NIB (mode terpisah)**: tombol **🔎 Cek Keaslian NIB** memeriksa
+  format NIB 13 digit, konsistensi NIB di seluruh dokumen, 8 penanda dokumen OSS,
+  kelengkapan field, provinsi + kode pos, kewajaran telepon/email, placeholder,
+  dan riwayat NIB dengan nama berbeda. Skor 0–100 + verdict tiga tingkat.
+  Semua aturan deterministik: tanpa AI, tanpa model, tanpa API.
 - **UI 100% tombol**: menu utama, panduan, status server real-time (antrean, RAM,
   uptime, mesin render), serta tombol **Salin Teks Data**, **Unduh JPEG Asli (HD)**,
   dan **Menu Utama** di setiap hasil.
@@ -53,9 +58,10 @@ nib-pdf-telegram-bot/
 ├── parser/
 │   └── nib_parser.py       # parser regex + penyusun caption
 ├── services/
+│   ├── authenticity.py     # aturan cek keaslian dokumen NIB (tanpa AI)
 │   ├── duplicates.py       # hash SHA-256 + pelacak PDF duplikat
 │   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
-├── tests/                  # 62 uji: parser, pipeline PDF, alur bot (fake API)
+├── tests/                  # 78 uji: parser, pipeline PDF, alur bot (fake API)
 ├── start.sh                # wake-lock, bersihkan temp, auto-restart
 ├── requirements.txt
 ├── .env.example
@@ -154,6 +160,10 @@ python bot.py
 6. **PDF duplikat** (isi sama, dikirim lagi dalam 1 jam) tidak langsung
    dikonversi. Bot mengirim peringatan + tombol **✅ Lanjut Konversi** dan
    **❌ Batal**; tombol berlaku 10 menit.
+7. **Cek keaslian NIB**: tekan **🔎 Cek Keaslian NIB** → **📄 Kirim PDF untuk
+   Dicek** → kirim satu PDF. Bot membalas laporan skor + checklist, tanpa
+   merender JPEG. Tombol di laporan: **📋 Salin Laporan**,
+   **📄 Konversi PDF Ini ke JPEG**, **🌐 Cek Resmi di OSS**, **🏠 Menu Utama**.
 
 File non-PDF langsung mendapat peringatan ramah + tombol **🏠 Menu Utama**.
 File di atas 20 MB (batas unduh Bot API) juga ditolak dengan pesan jelas.
@@ -162,16 +172,59 @@ File di atas 20 MB (batas unduh Bot API) juga ditolak dengan pesan jelas.
 
 | Menu | Tombol |
 |---|---|
-| Home | `📄 Mulai Convert PDF NIB`, `📖 Cara Penggunaan`, `📊 Status Server` |
+| Home | `📄 Mulai Convert PDF NIB`, `🔎 Cek Keaslian NIB`, `📖 Cara Penggunaan`, `📊 Status Server` |
 | Panduan / Convert | `🔙 Kembali` |
 | Status Server | `🔄 Refresh`, `🔙 Kembali` |
 | Hasil konversi | `📋 Salin Teks Data`, `🖼️ Unduh JPEG Asli (HD)`, `🏠 Menu Utama` |
 | Peringatan duplikat | `✅ Lanjut Konversi`, `❌ Batal` |
+| Cek keaslian | `📄 Kirim PDF untuk Dicek`, `🔙 Kembali` |
+| Laporan keaslian | `📋 Salin Laporan`, `📄 Konversi PDF Ini ke JPEG`, `🌐 Cek Resmi di OSS`, `🏠 Menu Utama` |
 | Pesan data | `🗑️ Tutup` |
 
 Semua navigasi memakai `edit_text`, sehingga chat tidak dipenuhi pesan baru.
 Pesan foto tidak bisa diedit menjadi teks, jadi bot menghapus foto lalu
 mengirim dashboard baru.
+
+## Cek keaslian NIB (tanpa AI)
+
+Mode ini dipisah dari konversi: pengguna menekan **🔎 Cek Keaslian NIB**,
+lalu **📄 Kirim PDF untuk Dicek**. Bot hanya menganalisis teks PDF (tanpa
+merender JPEG), membalas laporan, dan menyimpan PDF 15 menit agar tombol
+**📄 Konversi PDF Ini ke JPEG** tetap bisa dipakai.
+
+| Pemeriksaan | Bobot | Contoh temuan |
+|---|---|---|
+| NIB 13 digit angka | 20 | `Field NIB tidak berisi 13 digit` |
+| Konsistensi NIB di seluruh dokumen | 15 | `NIB tidak konsisten: 8120013201792, 8120013201799` |
+| 8 penanda dokumen OSS (BKPM, Cipta Kerja, KBLI, skala usaha, status PMDN/PMA, tanggal terbit, kalimat berlaku) | 20 | `Hanya 3/8 penanda dokumen OSS` |
+| Kelengkapan lima field | 15 | `Field kosong: Email` |
+| Provinsi (38 provinsi) + kode pos 5 digit | 10 | `Provinsi tidak dikenali di alamat` |
+| Kewajaran telepon & email | 10 | `Email tidak lazim: admin@` |
+| Placeholder `CONTOH`/`DRAFT`/`SAMPLE`/`XXX` | 10 | `Dokumen memakai kata placeholder: "contoh"` |
+| Riwayat NIB dengan nama berbeda (per pengguna, RAM) | penalti | `NIB ini pernah muncul dengan nama berbeda: "PT LAIN"` |
+
+Verdict: **✅ Sesuai format dokumen OSS** (skor ≥ 80 tanpa temuan fatal),
+**⚠️ Perlu dicek manual** (50–79), **❌ Tidak seperti dokumen OSS** (ada temuan
+fatal atau skor < 50), dan **❔ Tidak bisa dinilai** untuk PDF hasil scan tanpa
+lapisan teks.
+
+### Kenapa tidak mengecek langsung ke OSS
+
+Endpoint publik OSS (`api-prd.oss.go.id/v1/reg/public/nib`) menolak request
+tanpa header `user_key` + token Cloudflare Turnstile:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}" -X POST \
+  -H "Content-Type: application/json" -d '{"nib":"8120013201792"}' \
+  https://api-prd.oss.go.id/v1/reg/public/nib
+# 403 — Authentication parameters missing
+```
+
+Bot **tidak** memalsukan token anti-bot tersebut. Karena itu laporan selalu
+menyertakan tombol **🌐 Cek Resmi di OSS** yang membuka
+`https://oss.go.id/id/pencarian-nib`; pengguna menempelkan NIB (tombol
+**📋 Salin Laporan** sudah memuat NIB-nya) dan melihat hasil resmi di sana.
+Artinya: bot menilai **keutuhan dokumen**, bukan status registrasi di OSS.
 
 ## Cara kerja parser (tanpa AI)
 
@@ -221,6 +274,9 @@ Semua di `config.py`:
 | `TEXT_PAGES` | `3` | Halaman yang dibaca untuk mengekstrak data NIB |
 | `DUPLICATE_WINDOW_SECONDS` | `3600` | Lama PDF yang sama dianggap duplikat |
 | `DUPLICATE_CONFIRM_TTL` | `600` | Masa berlaku tombol Lanjut/Batal |
+| `VERIFY_MODE_TTL` | `600` | Lama mode "kirim PDF untuk dicek" aktif |
+| `VERIFY_JOB_TTL` | `900` | Masa simpan PDF hasil verifikasi |
+| `OSS_CHECK_URL` | `https://oss.go.id/id/pencarian-nib` | Tautan cek resmi di OSS |
 | `MAX_PDF_BYTES` | `20 MB` | Batas unduh Bot API |
 | `CAPTION_SOFT_LIMIT` | `1000` | Ambang pemotongan alamat |
 | `TEMP_TTL_SECONDS` | `900` | Umur file sementara (15 menit) |
@@ -252,7 +308,7 @@ menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
 python -m unittest discover -s tests -t .
 ```
 
-62 uji tanpa jaringan:
+78 uji tanpa jaringan:
 
 - `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
   variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.

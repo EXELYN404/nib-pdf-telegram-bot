@@ -55,9 +55,26 @@ BOT_INFO = {
 }
 
 
-def make_pdf_bytes(pages: int = 1) -> bytes:
+OSS_LINES = [
+    "NOMOR INDUK BERUSAHA (NIB) 8120013201792",
+    "Berdasarkan Undang-Undang Nomor 11 Tahun 2020 tentang Cipta Kerja",
+    "Badan Koordinasi Penanaman Modal",
+    "Nama Perusahaan : PT UJI KEASLIAN NIB",
+    "Alamat Kantor : Jl. Uji No. 9, Kel. Sukamaju, Kota Depok, Jawa Barat 16415",
+    "Nomor Telepon : 021-8765432",
+    "Email : uji@keaslian.co.id",
+    "Kode dan Nama KBLI : 46510",
+    "Status Penanaman Modal : PMDN",
+    "Skala Usaha : Menengah",
+    "Diterbitkan di Jakarta pada tanggal 12 Januari 2024",
+    "NIB ini berlaku di seluruh wilayah Republik Indonesia",
+    "NOMOR INDUK BERUSAHA (NIB) 8120013201792",
+]
+
+
+def make_pdf_bytes(pages: int = 1, lines: list[str] | None = None) -> bytes:
     document = fitz.open()
-    lines = [
+    lines = lines or [
         "NOMOR INDUK BERUSAHA (NIB) : 1234567890123",
         "Nama Pelaku Usaha : PT BOT UJI",
         "Alamat Kantor : Jl. Bot No. 1, Jakarta Pusat 10110",
@@ -268,6 +285,9 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         bot_module.DUPLICATES.clear()
         bot_module.RATE.clear()
         bot_module.USER_PENDING.clear()
+        bot_module.VMODE.clear()
+        bot_module.VJOBS.clear()
+        bot_module.NAME_HISTORY.clear()
 
     async def asyncTearDown(self) -> None:
         await self.bot.session.close()
@@ -321,7 +341,7 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         return payload
 
     async def test_full_flow(self) -> None:
-        # 1. /start -> menu utama dengan tiga tombol
+        # 1. /start -> menu utama dengan empat tombol
         await self.feed(self.message_update(self.user_message(1, text="/start")))
         start = self.fake.last("sendMessage")
         self.assertIsNotNone(start)
@@ -329,7 +349,12 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         labels = [button["text"] for row in markup["inline_keyboard"] for button in row]
         self.assertEqual(
             labels,
-            ["📄 Mulai Convert PDF NIB", "📖 Cara Penggunaan", "📊 Status Server"],
+            [
+                "📄 Mulai Convert PDF NIB",
+                "🔎 Cek Keaslian NIB",
+                "📖 Cara Penggunaan",
+                "📊 Status Server",
+            ],
         )
 
         # 2. Tombol menu -> edit pesan, bukan kirim baru
@@ -540,6 +565,76 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
             self.bot_module.cleanup_temp()
             self.assertNotIn("lama", self.bot_module.PENDING)
             self.assertFalse(job_dir.exists())
+
+    async def test_verify_mode_reports_and_converts(self) -> None:
+        self.fake.pdf_bytes = make_pdf_bytes(lines=OSS_LINES)
+
+        await self.feed(self.callback_update("menu:verify", message_id=60, text="menu"))
+        self.assertIn("Cek Keaslian NIB", self.fake.last("editMessageText")["text"])
+
+        await self.feed(self.callback_update("verify:start", message_id=60, text="menu"))
+        self.assertIn("Menunggu PDF NIB", self.fake.last("editMessageText")["text"])
+        self.assertIn(USER_ID, self.bot_module.VMODE)
+
+        await self.feed(
+            self.message_update(self.user_message(61, document=self.pdf_document()))
+        )
+        report = next(
+            fields
+            for fields in self.fake.calls("sendMessage")
+            if "Hasil Cek NIB" in fields.get("text", "")
+        )
+        self.assertIn("Sesuai format dokumen OSS", report["text"])
+        self.assertIn("100/100", report["text"])
+        self.assertNotIn(USER_ID, self.bot_module.VMODE, "mode verifikasi sekali pakai")
+        self.assertEqual(len(self.fake.calls("sendPhoto")), 0, "verifikasi tanpa render JPEG")
+
+        buttons = [
+            button
+            for row in json.loads(report["reply_markup"])["inline_keyboard"]
+            for button in row
+        ]
+        oss_button = next(button for button in buttons if button.get("url"))
+        self.assertEqual(oss_button["url"], self.bot_module.config.OSS_CHECK_URL)
+        go_token = next(
+            button["callback_data"]
+            for button in buttons
+            if button["callback_data"].startswith("verify:go:")
+        )
+
+        await self.feed(self.callback_update(go_token, message_id=61, text="laporan"))
+        self.assertEqual(len(self.fake.calls("sendPhoto")), 1, "tombol konversi harus kirim JPEG")
+
+    async def test_verify_copy_sends_plain_report(self) -> None:
+        self.fake.pdf_bytes = make_pdf_bytes(lines=OSS_LINES)
+        await self.feed(self.callback_update("verify:start", message_id=62, text="menu"))
+        await self.feed(
+            self.message_update(self.user_message(63, document=self.pdf_document()))
+        )
+        report = next(
+            fields
+            for fields in self.fake.calls("sendMessage")
+            if "Hasil Cek NIB" in fields.get("text", "")
+        )
+        buttons = [
+            button
+            for row in json.loads(report["reply_markup"])["inline_keyboard"]
+            for button in row
+        ]
+        copy_token = next(
+            button["callback_data"]
+            for button in buttons
+            if button["callback_data"].startswith("verify:copy:")
+        )
+        await self.feed(self.callback_update(copy_token, message_id=63, text="laporan"))
+        plain = self.fake.last("sendMessage")
+        self.assertIn("CEK KEASLIAN DOKUMEN NIB", plain["text"])
+        self.assertIn("8120013201792", plain["text"])
+
+    async def test_verify_mode_expires(self) -> None:
+        self.bot_module.VMODE[USER_ID] = 0.0
+        self.assertFalse(self.bot_module.verify_mode_active(USER_ID))
+        self.assertNotIn(USER_ID, self.bot_module.VMODE)
 
     async def test_duplicate_prompt_expired_token(self) -> None:
         await self.feed(self.callback_update("dup:go:tidakada", message_id=1000))
