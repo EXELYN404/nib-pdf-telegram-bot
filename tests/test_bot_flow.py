@@ -638,10 +638,11 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
 
         report = next(
             fields
-            for fields in self.fake.calls("sendMessage")
-            if "Hasil Cek Foto NIB" in fields.get("text", "")
+            for fields in self.fake.calls("sendPhoto")
+            if "Hasil Cek Foto NIB" in fields.get("caption", "")
         )
-        self.assertIn("Tanpa OCR", report["text"])
+        self.assertIn("Tanpa OCR", report["caption"])
+        self.assertLessEqual(len(report["caption"]), 1024)
         self.assertNotIn(USER_ID, self.bot_module.VMODE, "mode verifikasi sekali pakai")
 
         buttons = [
@@ -681,10 +682,10 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(self.message_update(self.user_message(74, document=document)))
         report = next(
             fields
-            for fields in self.fake.calls("sendMessage")
-            if "Hasil Cek Foto NIB" in fields.get("text", "")
+            for fields in self.fake.calls("sendPhoto")
+            if "Hasil Cek Foto NIB" in fields.get("caption", "")
         )
-        self.assertIn("Tanpa OCR", report["text"])
+        self.assertIn("Tanpa OCR", report["caption"])
 
     async def test_verify_copy_sends_plain_report(self) -> None:
         self.fake.pdf_bytes = make_pdf_bytes(lines=OSS_LINES)

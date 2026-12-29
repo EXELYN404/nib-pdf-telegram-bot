@@ -134,6 +134,37 @@ class HelperTest(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_BOT, "aiogram tidak terpasang")
+class PhotoCaptionTest(unittest.TestCase):
+    def _report(self, count: int):
+        from services.authenticity import INFO, Check
+        from services.image_forensics import VERDICT_CLEAN, ImageReport
+
+        return ImageReport(
+            score=100,
+            verdict=VERDICT_CLEAN,
+            checks=[Check(INFO, "catatan " + "x" * 120) for _ in range(count)],
+            width=1240,
+            height=1754,
+            fmt="JPEG",
+        )
+
+    def test_short_report_becomes_full_caption(self):
+        caption = bot.build_photo_caption(self._report(3))
+        self.assertIn("Hasil Cek Foto NIB", caption)
+        self.assertIn("100/100", caption)
+        self.assertIn("oss.go.id", caption)
+
+    def test_long_report_caption_is_capped(self):
+        caption = bot.build_photo_caption(self._report(40))
+        self.assertLessEqual(len(caption), bot.CAPTION_LIMIT)
+        self.assertIn("Hasil Cek Foto NIB", caption)
+
+    def test_photo_report_keyboard_offers_pdf_button(self):
+        markup = bot.kb.photo_report_kb("tok", config.OSS_CHECK_URL)
+        callbacks = [button.callback_data for row in markup.inline_keyboard for button in row]
+        self.assertIn("verify:start", callbacks)
+
+
 class MemoryFallbackTest(unittest.TestCase):
     """Status RAM harus tetap jalan tanpa psutil (kasus Termux/Android)."""
 

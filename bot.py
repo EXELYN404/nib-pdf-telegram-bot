@@ -41,7 +41,7 @@ from parser.nib_parser import (
     build_data_text,
     parse_nib_text,
 )
-from services.authenticity import NibHistory, analyze, read_pdf_metadata
+from services.authenticity import FAIL, OK, WARN, NibHistory, analyze, read_pdf_metadata
 from services.duplicates import DuplicateTracker, SeenDocument, file_digest
 from services.image_forensics import analyze_image
 from services.pdf_converter import (
@@ -775,6 +775,7 @@ def verify_mode_active(user_id: int) -> bool:
 
 
 REPORT_ICONS = {"ok": "✅", "warn": "⚠️", "fail": "❌", "info": "ℹ️"}
+CAPTION_LIMIT = 1024
 
 
 def build_report_html(report) -> str:
@@ -810,6 +811,29 @@ def build_photo_html(report) -> str:
     return "\n".join(lines)[:4000]
 
 
+def build_photo_caption(report) -> str:
+    """Caption foto balasan. Bila kepanjangan, baris info dibuang lebih dulu."""
+    full = build_photo_html(report)
+    if len(full) <= CAPTION_LIMIT:
+        return full
+    lines = [
+        "<b>🔎 Hasil Cek Foto NIB</b>",
+        f"Status: <b>{html.escape(report.title)}</b>",
+        f"Skor: <b>{report.score}/100</b>",
+        f"Gambar: {report.width}×{report.height} {report.fmt}",
+        "",
+    ]
+    lines.extend(
+        f"{REPORT_ICONS.get(check.level, '•')} {html.escape(check.text)}"
+        for check in report.checks
+        if check.level in (OK, WARN, FAIL)
+    )
+    text = "\n".join(lines)
+    if len(text) > CAPTION_LIMIT:
+        text = text[: CAPTION_LIMIT - 1] + "…"
+    return text
+
+
 async def run_photo_check(
     bot: Bot,
     chat_id: int,
@@ -841,12 +865,23 @@ async def run_photo_check(
     STATS.users.add(user_id)
     with contextlib.suppress(Exception):
         await status_message.delete()
-    await bot.send_message(
-        chat_id,
-        build_photo_html(report),
-        reply_markup=kb.photo_report_kb(token, config.OSS_CHECK_URL),
-        parse_mode=ParseMode.HTML,
-    )
+    markup = kb.photo_report_kb(token, config.OSS_CHECK_URL)
+    try:
+        await bot.send_photo(
+            chat_id,
+            FSInputFile(image_path),
+            caption=build_photo_caption(report),
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as exc:
+        log.warning("send_photo laporan ditolak (%s), mengirim sebagai teks", exc)
+        await bot.send_message(
+            chat_id,
+            build_photo_html(report),
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+        )
     log.info("cek foto: %s (skor %s, %s)", file_name, report.score, report.verdict)
 
 

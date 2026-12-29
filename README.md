@@ -39,9 +39,10 @@ NOMOR INDUK BERUSAHA (NIB) 1234567890123
   relevan. Skor 0–100 + verdict. Semua deterministik: tanpa AI, tanpa model,
   tanpa API.
 - **Foto juga diterima**: kirim foto NIB (atau gambar sebagai Dokumen) di mode
-  cek keaslian. Bot memeriksa metadata EXIF, aplikasi penyunting, rasio A4,
-  resolusi, dan indikator kompresi (ELA). Tanpa OCR, jadi angka NIB tidak
-  dibaca dari foto.
+  cek keaslian. Bot membalas **foto + caption laporan dalam satu pesan**
+  (caption dipangkas ke batas 1024 karakter Telegram). Yang diperiksa:
+  metadata EXIF, aplikasi penyunting, rasio A4, resolusi, dan indikator
+  kompresi (ELA). Tanpa OCR, jadi angka NIB tidak dibaca dari foto.
 - **UI 100% tombol**: menu utama, panduan, status server real-time (antrean, RAM,
   uptime, mesin render), serta tombol **Salin Teks Data**, **Unduh JPEG Asli (HD)**,
   dan **Menu Utama** di setiap hasil.
@@ -67,7 +68,7 @@ nib-pdf-telegram-bot/
 │   ├── authenticity.py     # aturan cek keaslian dokumen NIB (tanpa AI)
 │   ├── duplicates.py       # hash SHA-256 + pelacak PDF duplikat
 │   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
-├── tests/                  # 94 uji: parser, pipeline PDF, alur bot (fake API)
+├── tests/                  # 97 uji: parser, pipeline PDF, alur bot (fake API)
 ├── start.sh                # wake-lock, bersihkan temp, auto-restart
 ├── requirements.txt
 ├── .env.example
@@ -171,7 +172,10 @@ python bot.py
    checklist, tanpa merender JPEG. Tombol di laporan PDF: **📋 Salin Laporan**,
    **📄 Konversi PDF Ini ke JPEG**, **🌐 Cek Resmi di OSS**, **🏠 Menu Utama**.
    Tombol di laporan foto: **📋 Salin Laporan**, **📄 Kirim PDF Asli (Cek Data)**,
-   **🌐 Cek Resmi di OSS**, **🏠 Menu Utama**.
+   **🌐 Cek Resmi di OSS**, **🏠 Menu Utama**. Balasan foto berupa gambar yang
+   sama dengan caption berisi laporan; kalau caption kepanjangan, baris info
+   dibuang lebih dulu, dan bila `send_photo` ditolak laporan dikirim sebagai
+   teks biasa.
    Foto di luar mode ini hanya dapat petunjuk, karena konversi butuh PDF.
 
 File non-PDF langsung mendapat peringatan ramah + tombol **🏠 Menu Utama**.
@@ -349,7 +353,7 @@ menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
 python -m unittest discover -s tests -t .
 ```
 
-94 uji tanpa jaringan:
+97 uji tanpa jaringan:
 
 - `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
   variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.
