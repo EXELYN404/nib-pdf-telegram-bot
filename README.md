@@ -32,10 +32,12 @@ NOMOR INDUK BERUSAHA (NIB) 1234567890123
   menampilkan peringatan + tombol **Lanjut Konversi** / **Batal**. Ingatan ini
   disimpan di RAM (hilang saat bot restart) dan berlaku per pengguna.
 - **Cek keaslian NIB (mode terpisah)**: tombol **🔎 Cek Keaslian NIB** memeriksa
-  format NIB 13 digit, konsistensi NIB di seluruh dokumen, 8 penanda dokumen OSS,
+  format NIB 13 digit, konsistensi NIB di seluruh dokumen, penanda dokumen OSS,
   kelengkapan field, provinsi + kode pos, kewajaran telepon/email, placeholder,
-  dan riwayat NIB dengan nama berbeda. Skor 0–100 + verdict tiga tingkat.
-  Semua aturan deterministik: tanpa AI, tanpa model, tanpa API.
+  dan riwayat NIB dengan nama berbeda. Bot juga mengenali jenis dokumen (halaman
+  NIB, Sertifikat Standar, Izin, PB-UMKU, SIUP) lalu hanya menuntut penanda yang
+  relevan. Skor 0–100 + verdict. Semua deterministik: tanpa AI, tanpa model,
+  tanpa API.
 - **UI 100% tombol**: menu utama, panduan, status server real-time (antrean, RAM,
   uptime, mesin render), serta tombol **Salin Teks Data**, **Unduh JPEG Asli (HD)**,
   dan **Menu Utama** di setiap hasil.
@@ -61,7 +63,7 @@ nib-pdf-telegram-bot/
 │   ├── authenticity.py     # aturan cek keaslian dokumen NIB (tanpa AI)
 │   ├── duplicates.py       # hash SHA-256 + pelacak PDF duplikat
 │   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
-├── tests/                  # 78 uji: parser, pipeline PDF, alur bot (fake API)
+├── tests/                  # 82 uji: parser, pipeline PDF, alur bot (fake API)
 ├── start.sh                # wake-lock, bersihkan temp, auto-restart
 ├── requirements.txt
 ├── .env.example
@@ -196,17 +198,30 @@ merender JPEG), membalas laporan, dan menyimpan PDF 15 menit agar tombol
 |---|---|---|
 | NIB 13 digit angka | 20 | `Field NIB tidak berisi 13 digit` |
 | Konsistensi NIB di seluruh dokumen | 15 | `NIB tidak konsisten: 8120013201792, 8120013201799` |
-| 8 penanda dokumen OSS (BKPM, Cipta Kerja, KBLI, skala usaha, status PMDN/PMA, tanggal terbit, kalimat berlaku) | 20 | `Hanya 3/8 penanda dokumen OSS` |
-| Kelengkapan lima field | 15 | `Field kosong: Email` |
+| Penanda dokumen OSS | 20 | `Penanda OSS 3/4; hilang: Status Penanaman Modal` |
+| Kelengkapan field utama | 15 | `Field kosong: Email` |
 | Provinsi (38 provinsi) + kode pos 5 digit | 10 | `Provinsi tidak dikenali di alamat` |
 | Kewajaran telepon & email | 10 | `Email tidak lazim: admin@` |
 | Placeholder `CONTOH`/`DRAFT`/`SAMPLE`/`XXX` | 10 | `Dokumen memakai kata placeholder: "contoh"` |
 | Riwayat NIB dengan nama berbeda (per pengguna, RAM) | penalti | `NIB ini pernah muncul dengan nama berbeda: "PT LAIN"` |
 
-Verdict: **✅ Sesuai format dokumen OSS** (skor ≥ 80 tanpa temuan fatal),
-**⚠️ Perlu dicek manual** (50–79), **❌ Tidak seperti dokumen OSS** (ada temuan
-fatal atau skor < 50), dan **❔ Tidak bisa dinilai** untuk PDF hasil scan tanpa
-lapisan teks.
+Penanda yang dituntut menyesuaikan jenis dokumen:
+
+- **Halaman NIB** (ada kalimat “NIB ini berlaku di seluruh wilayah”): Nomor Induk
+  Berusaha, lembaga penerbit (Pemerintah RI/OSS/BKPM), dasar hukum Cipta Kerja,
+  KBLI, status penanaman modal, tanggal terbit, kalimat berlaku.
+- **Izin/sertifikat OSS lain** (Sertifikat Standar, Izin, PB-UMKU, SIUP): Nomor
+  Induk Berusaha, lembaga penerbit, KBLI, status penanaman modal. Field telepon
+  dan email hanya dinilai bila memang dicantumkan, jadi dokumen izin tidak
+  dihukum karena tidak memuat kontak.
+
+Skor selalu dinormalisasi ke bobot yang berlaku, sehingga dokumen yang memang
+tidak memuat suatu bagian tidak kehilangan poin.
+
+Verdict: **✅ Terlihat resmi (dokumen NIB)** (≥ 80), **✅ Terlihat resmi (dokumen
+OSS lain)** (≥ 75), **⚠️ Perlu dicek manual** (50–79), **❌ Tidak seperti dokumen
+OSS** (ada temuan fatal atau skor < 50), dan **❔ Tidak bisa dinilai** untuk PDF
+hasil scan tanpa lapisan teks.
 
 ### Kenapa tidak mengecek langsung ke OSS
 
@@ -308,7 +323,7 @@ menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
 python -m unittest discover -s tests -t .
 ```
 
-78 uji tanpa jaringan:
+82 uji tanpa jaringan:
 
 - `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
   variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.

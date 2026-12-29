@@ -6,13 +6,17 @@ import unittest
 
 from parser.nib_parser import parse_nib_text
 from services.authenticity import (
+    DOC_LICENSE,
+    DOC_NIB,
     FAIL,
     OK,
     VERDICT_OFFICIAL,
+    VERDICT_OFFICIAL_OTHER,
     VERDICT_SUSPICIOUS,
     VERDICT_UNKNOWN,
     NibHistory,
     analyze,
+    doc_kind,
     find_nib_occurrences,
     province_in,
 )
@@ -43,6 +47,8 @@ class AuthenticityTest(unittest.TestCase):
         self.assertEqual(report.verdict, VERDICT_OFFICIAL)
         self.assertEqual(report.score, 100)
         self.assertEqual(report.nib, "8120013201792")
+        self.assertEqual(report.doc_type, DOC_NIB)
+        self.assertIn("dokumen NIB", report.title)
         self.assertTrue(any(check.level == OK for check in report.checks))
 
     def test_inconsistent_nib_is_suspicious(self) -> None:
@@ -82,6 +88,60 @@ class AuthenticityTest(unittest.TestCase):
 
     def test_report_text_mentions_official_link(self) -> None:
         self.assertIn("oss.go.id", report_of(OSS_TEXT).as_text())
+
+
+SIUP_TEXT = """PEMERINTAH REPUBLIK INDONESIA
+IZIN USAHA
+(Surat Izin Usaha Perdagangan (SIUP))
+Berdasarkan ketentuan Pasal 19 ayat (2), Lembaga OSS menerbitkan Izin Usaha
+Surat Izin Usaha Perdagangan (SIUP) kepada:
+Nama Usaha : PT JASA KELISTRIKAN INDONESIA
+Nomor Induk Berusaha : 0220206152206
+Alamat Kantor / : JALAN RS. FATMAWATI NO.15, Kel. Gandaria Selatan,
+Korespondensi Kec. Cilandak, Kota Adm. Jakarta Selatan, Prov. DKI Jakarta
+Kode KBLI : Lihat Lampiran
+"""
+
+SERTIFIKAT_TEXT = """PEMERINTAH REPUBLIK INDONESIA
+PERIZINAN BERUSAHA BERBASIS RISIKO
+SERTIFIKAT STANDAR : 91201013208830009
+Berdasarkan Undang-Undang Nomor 6 Tahun 2023 tentang Cipta Kerja, Pemerintah
+Republik Indonesia menerbitkan Sertifikat Standar kepada Pelaku Usaha:
+1. Nama Pelaku Usaha : PT WIDE DAN PIN
+2. Nomor Induk Berusaha (NIB) : 9120101320883
+3. Alamat Kantor : Sentra Menteng Blok MN/71, Kec. Pondok Aren, Provinsi Banten,
+Kode Pos: 15424
+4. Status Penanaman Modal : PMDN
+5. No. Telepon : 0217459434
+6. Kode Klasifikasi Baku Lapangan Usaha Indonesia : 78421 (KBLI)
+"""
+
+
+class RealWorldFormatTest(unittest.TestCase):
+    def test_nib_without_parenthesis_is_found(self) -> None:
+        self.assertEqual(find_nib_occurrences(SIUP_TEXT), ["0220206152206"])
+
+    def test_siup_is_classified_as_other_oss_document(self) -> None:
+        report = report_of(SIUP_TEXT)
+        self.assertEqual(report.doc_type, DOC_LICENSE)
+        self.assertEqual(report.doc_label, "SIUP")
+        self.assertEqual(report.verdict, VERDICT_OFFICIAL_OTHER)
+        self.assertGreaterEqual(report.score, 75)
+        self.assertTrue(any("bukan halaman NIB" in check.text for check in report.checks))
+
+    def test_single_nib_occurrence_is_not_penalized(self) -> None:
+        report = report_of(SERTIFIKAT_TEXT)
+        self.assertEqual(report.doc_type, DOC_LICENSE)
+        self.assertEqual(report.score, 100)
+        self.assertTrue(
+            any(check.level == OK and "tercetak sekali" in check.text for check in report.checks)
+        )
+
+    def test_document_kind_detection(self) -> None:
+        self.assertEqual(doc_kind(OSS_TEXT)[0], DOC_NIB)
+        self.assertEqual(doc_kind(SIUP_TEXT)[1], "SIUP")
+        self.assertEqual(doc_kind("IZIN : 02200032108830001\nNama : PT X")[1], "Izin Berusaha")
+        self.assertEqual(doc_kind("teks biasa tanpa penanda")[0], "unknown")
 
 
 class HelperTest(unittest.TestCase):

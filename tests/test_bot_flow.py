@@ -584,7 +584,7 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
             for fields in self.fake.calls("sendMessage")
             if "Hasil Cek NIB" in fields.get("text", "")
         )
-        self.assertIn("Sesuai format dokumen OSS", report["text"])
+        self.assertIn("Terlihat resmi (dokumen NIB)", report["text"])
         self.assertIn("100/100", report["text"])
         self.assertNotIn(USER_ID, self.bot_module.VMODE, "mode verifikasi sekali pakai")
         self.assertEqual(len(self.fake.calls("sendPhoto")), 0, "verifikasi tanpa render JPEG")
