@@ -20,17 +20,21 @@ EMPTY = "-"
 
 # (kunci, pola regex). Urutan penting: label yang lebih panjang didahulukan.
 _LABELS: tuple[tuple[str, str], ...] = (
-    ("nama", r"\bnama\s+pelaku\s+usaha\b"),
-    ("nama", r"\bnama\s+perusahaan\b"),
-    ("alamat", r"\balamat\s+kantor\b"),
+    ("nama", r"\bnama\s+(?:pelaku\s+usaha|perusahaan|usaha)\b"),
+    ("alamat", r"\balamat\s+(?:kantor|usaha|perusahaan)\b"),
     ("kode_pos", r"\bkode\s+pos\b"),
-    ("telepon", r"\b(?:no\.?\s*telepon|nomor\s+telepon|telepon)\b"),
+    ("telepon", r"\b(?:no\.?\s*telepon|nomor\s+telepon|telepon|telp)\b"),
     ("email", r"\b(?:e-?mail|surel)\b"),
     ("nib", r"\bnomor\s+induk\s+berusaha(?:\s*\(\s*nib\s*)?"),
 )
 
+# Label OSS sering bernomor ("2. Alamat Kantor"); nomornya ikut dimasukkan agar
+# tidak menempel di nilai field sebelumnya.
 _LABEL_RE = re.compile(
-    "|".join(f"(?P<g{i}>{pattern})" for i, (_, pattern) in enumerate(_LABELS)),
+    "|".join(
+        f"(?P<g{i}>(?:\\d{{1,2}}\\s*[.)]\\s*)?{pattern})"
+        for i, (_, pattern) in enumerate(_LABELS)
+    ),
     re.IGNORECASE,
 )
 _GROUP_KEYS = {f"g{i}": key for i, (key, _) in enumerate(_LABELS)}
@@ -43,7 +47,7 @@ _NIB_13_RE = re.compile(r"(?<!\d)\d{13}(?!\d)")
 _NIB_GROUPED_RE = re.compile(r"(?<!\d)(?:\d[\s\-]?){12,14}\d(?!\d)")
 # Footer halaman yang sering ikut terbaca setelah nilai field.
 _FURNITURE_RE = re.compile(
-    r"^(?:halaman\b|dokumen\s+ini\b|dicetak\b|sistem\s+oss\b|www\.)",
+    r"^(?:halaman\b|dokumen\s+ini\b|dicetak\b|sistem\s+oss\b|www\.|\d{1,2}[.)]\s+[A-Z])",
     re.IGNORECASE,
 )
 
@@ -98,11 +102,21 @@ def _join_lines(chunk: str) -> str:
         line = _SPACES.sub(" ", line).strip(" |")
         if not line:
             continue
-        if parts and not parts[-1].endswith((",", ";")):
-            parts[-1] += ","
+        if parts:
+            previous = parts[-1]
+            # "Kec." + "Rungkut" harus jadi "Kec. Rungkut", bukan "Kec., Rungkut".
+            separator = (
+                " "
+                if previous.endswith((",", ";", ":", ".", "!", "?"))
+                else ", "
+            )
+            parts[-1] = previous + separator
         parts.append(line)
-    text = " ".join(parts)
+    text = "".join(parts)
     text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\s+([,.;:])", r"\1", text)
+    text = re.sub(r",\s*([.;])", r"\1", text)
+    text = re.sub(r",\s*,+", ",", text)
     return text.strip(" ,")
 
 

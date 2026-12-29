@@ -139,10 +139,15 @@ def _text_with_pypdf(pdf_path: Path, max_pages: int) -> str:
             reader.decrypt("")
         except Exception:  # pragma: no cover - PDF terenkripsi password
             return ""
-    parts: list[str] = []
-    for page in reader.pages[:max_pages]:
-        parts.append(page.extract_text() or "")
-    return "\n".join(parts)
+    pages = reader.pages[:max_pages]
+    try:
+        # Mode layout menjaga posisi kolom, jauh lebih akurat untuk dokumen OSS.
+        layout = "\n".join(page.extract_text(extraction_mode="layout") or "" for page in pages)
+        if layout.strip():
+            return layout
+    except (TypeError, ValueError, NotImplementedError):
+        pass
+    return "\n".join(page.extract_text() or "" for page in pages)
 
 
 def _text_with_pdfplumber(pdf_path: Path, max_pages: int) -> str:
@@ -155,6 +160,28 @@ def _text_with_pdfplumber(pdf_path: Path, max_pages: int) -> str:
     return "\n".join(parts)
 
 
+_LINE_TOLERANCE = 3.0  # jarak vertikal (poin) yang masih dianggap satu baris
+
+
+def _fitz_page_lines(page) -> str:
+    """Susun ulang baris berdasarkan posisi kata, bukan urutan stream PDF."""
+    words = page.get_text("words")
+    words = [word for word in words if len(word) >= 5 and str(word[4]).strip()]
+    words.sort(key=lambda word: ((word[1] + word[3]) / 2, word[0]))
+
+    rows: list[tuple[float, list[tuple[float, str]]]] = []
+    for word in words:
+        x0, y0, _, y1, text = word[0], word[1], word[2], word[3], word[4]
+        center = (y0 + y1) / 2
+        if rows and abs(center - rows[-1][0]) <= _LINE_TOLERANCE:
+            rows[-1][1].append((x0, text))
+        else:
+            rows.append((center, [(x0, text)]))
+    return "\n".join(
+        " ".join(text for _, text in sorted(row)) for _, row in rows
+    )
+
+
 def _text_with_fitz(pdf_path: Path, max_pages: int) -> str:
     try:
         import pymupdf as fitz
@@ -164,7 +191,7 @@ def _text_with_fitz(pdf_path: Path, max_pages: int) -> str:
     document = fitz.open(str(pdf_path))
     try:
         parts = [
-            document.load_page(index).get_text("text") or ""
+            _fitz_page_lines(document.load_page(index))
             for index in range(min(document.page_count, max_pages))
         ]
     finally:
@@ -173,11 +200,15 @@ def _text_with_fitz(pdf_path: Path, max_pages: int) -> str:
 
 
 def extract_pdf_text(pdf_path: Path, max_pages: int = 3) -> str:
-    """Ambil teks mentah PDF dengan rantai fallback lokal."""
+    """Ambil teks mentah PDF dengan rantai fallback lokal.
+
+    PyMuPDF didahulukan karena baris disusun dari koordinat kata, sehingga
+    label dan nilainya tidak tercampur walau PDF-nya multi-kolom.
+    """
     for name, extractor in (
+        ("pymupdf", _text_with_fitz),
         ("pypdf", _text_with_pypdf),
         ("pdfplumber", _text_with_pdfplumber),
-        ("pymupdf", _text_with_fitz),
     ):
         try:
             text = extractor(pdf_path, max_pages)
@@ -185,6 +216,7 @@ def extract_pdf_text(pdf_path: Path, max_pages: int = 3) -> str:
             log.debug("ekstraksi teks via %s gagal: %s", name, exc)
             continue
         if text and text.strip():
+            log.debug("teks PDF diekstrak dengan %s (%d karakter)", name, len(text))
             return text
     return ""
 

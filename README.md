@@ -18,7 +18,9 @@ NOMOR INDUK BERUSAHA (NIB) 1234567890123
 
 - **Hanya halaman 1** yang dirender menjadi JPEG 300 DPI, memakai `pdf2image` +
   `poppler` (ringan di Termux) dengan fallback otomatis ke `PyMuPDF` (`fitz`).
-- **Ekstraksi teks deterministik** dengan `pypdf` (fallback `pdfplumber`/`fitz`),
+- **Ekstraksi teks sadar tata letak**: baris disusun dari koordinat kata
+  (PyMuPDF), lalu `pypdf` mode layout, lalu `pdfplumber`. Label dan nilainya
+  tidak tercampur walau PDF-nya multi-kolom.
   lalu diurai oleh parser regex khusus layout NIB OSS — tanpa AI.
 - **Caption lima field**: Nama Perusahaan, Alamat Kantor, Nomor Telepon, Email,
   dan NIB 13 digit. Field yang tidak ditemukan ditulis `-`.
@@ -48,7 +50,7 @@ nib-pdf-telegram-bot/
 │   └── nib_parser.py       # parser regex + penyusun caption
 ├── services/
 │   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
-├── tests/                  # 43 uji: parser, pipeline PDF, alur bot (fake API)
+├── tests/                  # 49 uji: parser, pipeline PDF, alur bot (fake API)
 ├── start.sh                # wake-lock, bersihkan temp, auto-restart
 ├── requirements.txt
 ├── .env.example
@@ -175,11 +177,16 @@ tersebut dan label berikutnya**. Pendekatan ini menangani:
 
 Detail lain:
 
+- Label bernomor seperti `1. Nama Pelaku Usaha` dan `2. Alamat Kantor` dikenali
+  utuh, jadi nomornya tidak menempel ke nilai field sebelumnya.
+- Pemisah tab (umum pada PDF OSS) dirapikan menjadi spasi.
 - `Kode Pos` dianggap bagian dari alamat, bukan field terpisah.
-- Baris alamat digabung menjadi satu paragraf dengan koma yang rapi.
+- Baris alamat digabung menjadi satu paragraf; koma hanya ditambahkan bila baris
+  sebelumnya belum berakhir dengan tanda baca, sehingga `Kec.` + `Rungkut`
+  menjadi `Kec. Rungkut` (bukan `Kec., Rungkut`).
 - NIB dicari 13 digit; bila PDF menulis `1234 5678 9012 3`, spasi dihapus.
-- Footer halaman seperti `Halaman 1 dari 3` atau `Dokumen ini dicetak ...`
-  diabaikan, jadi tidak ikut masuk ke nama perusahaan atau alamat.
+- Footer halaman seperti `Halaman 1 dari 3`, `Dokumen ini dicetak ...`, atau
+  baris bernomor bagian lain diabaikan, jadi tidak ikut masuk ke nilai field.
 - Jika caption melebihi 1.000 karakter, hanya **Alamat Kantor** yang dipotong
   dengan `...` sampai total aman (batas keras Telegram 1.024 karakter).
 
@@ -229,7 +236,7 @@ menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
 python -m unittest discover -s tests -t .
 ```
 
-43 uji tanpa jaringan:
+49 uji tanpa jaringan:
 
 - `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
   variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.

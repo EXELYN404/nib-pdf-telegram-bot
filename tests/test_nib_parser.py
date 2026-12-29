@@ -93,6 +93,63 @@ class ParseStackedLayoutTest(unittest.TestCase):
         self.assertEqual(data.nib, "1234567890123")
 
 
+class ParseOssNumberedLayoutTest(unittest.TestCase):
+    """Layout OSS nyata: label bernomor, tab, alamat terlipat."""
+
+    TEXT = (
+        "NOMOR INDUK BERUSAHA: 8120013201792\n"
+        "1. Nama Pelaku Usaha : PT TRISURO ARTHA MEDITECH\n"
+        "2. Alamat Kantor : RUKO NIRWANA EKSEKUTIF BLOK RK 75 JL. KENDALSARI\n"
+        "WONOREJO RUNGKUT SURABAYA, Desa/Kelurahan Wonorejo, Kec.\n"
+        "Rungkut, Kota Surabaya, Provinsi Jawa Timur,\n"
+        "Kode Pos: 60296\n"
+        "No. Telepon : 03187862622\n"
+        "Email : trisuro.arthameditech@gmail.com\n"
+        "3. Status Penanaman Modal : PMDN\n"
+    )
+
+    def test_numbered_labels_do_not_leak_into_values(self):
+        data = parse_nib_text(self.TEXT)
+        self.assertEqual(data.nama_perusahaan, "PT TRISURO ARTHA MEDITECH")
+        self.assertEqual(data.nomor_telepon, "03187862622")
+        self.assertEqual(data.email, "trisuro.arthameditech@gmail.com")
+        self.assertEqual(data.nib, "8120013201792")
+
+    def test_wrapped_address_is_joined_neatly(self):
+        data = parse_nib_text(self.TEXT)
+        self.assertEqual(
+            data.alamat_kantor,
+            "RUKO NIRWANA EKSEKUTIF BLOK RK 75 JL. KENDALSARI, "
+            "WONOREJO RUNGKUT SURABAYA, Desa/Kelurahan Wonorejo, "
+            "Kec. Rungkut, Kota Surabaya, Provinsi Jawa Timur, Kode Pos: 60296",
+        )
+        self.assertNotIn("Kec.,", data.alamat_kantor)
+
+    def test_tab_separated_values(self):
+        raw = (
+            "1. Nama\tPelaku\tUsaha : PT TAB SEJAHTERA\n"
+            "2. Alamat\tKantor : Jl.\tTab\tNo.\t5\n"
+            "No.\tTelepon : 021-555\n"
+            "Email : tab@contoh.co.id\n"
+        )
+        data = parse_nib_text(raw)
+        self.assertEqual(data.nama_perusahaan, "PT TAB SEJAHTERA")
+        self.assertEqual(data.alamat_kantor, "Jl. Tab No. 5")
+        self.assertEqual(data.nomor_telepon, "021-555")
+        self.assertEqual(data.email, "tab@contoh.co.id")
+
+    def test_alias_labels(self):
+        raw = (
+            "Nama Usaha : PT ALIAS\n"
+            "Alamat Usaha : Jl. Alias No. 1\n"
+            "Telp : 021-777\n"
+        )
+        data = parse_nib_text(raw)
+        self.assertEqual(data.nama_perusahaan, "PT ALIAS")
+        self.assertEqual(data.alamat_kantor, "Jl. Alias No. 1")
+        self.assertEqual(data.nomor_telepon, "021-777")
+
+
 class ParseMergedColumnsTest(unittest.TestCase):
     def test_merged_single_line(self):
         data = parse_nib_text(MERGED_TEXT)

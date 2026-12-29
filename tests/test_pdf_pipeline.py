@@ -8,6 +8,8 @@ from pathlib import Path
 
 from PIL import Image
 
+import services.pdf_converter as pdf_converter
+from parser.nib_parser import parse_nib_text
 from services.pdf_converter import (
     ConversionError,
     convert_pdf,
@@ -128,6 +130,49 @@ class PdfPipelineTest(unittest.TestCase):
             self.assertEqual(len(result.pages), 1)
             self.assertEqual(result.data.nama_perusahaan, "PT PDF NYATA")
             self.assertEqual(result.data.nib, "1234567890123")
+
+    def test_layout_text_follows_visual_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "dua-kolom.pdf"
+            document = fitz.open()
+            page = document.new_page(width=595, height=842)
+            # Footer ditulis lebih dulu di stream PDF, tapi posisinya di bawah.
+            page.insert_text((72, 780), "Dokumen ini diterbitkan sistem OSS", fontsize=9)
+            page.insert_text((72, 72), "NOMOR INDUK BERUSAHA: 1234567890123", fontsize=11)
+            page.insert_text((72, 110), "Nama Pelaku Usaha", fontsize=11)
+            page.insert_text((320, 110), ": PT DUA KOLOM", fontsize=11)
+            document.save(str(pdf))
+            document.close()
+
+            text = extract_pdf_text(pdf)
+            self.assertEqual(text.splitlines()[0], "NOMOR INDUK BERUSAHA: 1234567890123")
+            data = parse_nib_text(text)
+            self.assertEqual(data.nama_perusahaan, "PT DUA KOLOM")
+            self.assertEqual(data.nib, "1234567890123")
+
+    def test_falls_back_to_pypdf_without_pymupdf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "dua-kolom.pdf"
+            document = fitz.open()
+            page = document.new_page(width=595, height=842)
+            page.insert_text((72, 72), "NOMOR INDUK BERUSAHA: 1234567890123", fontsize=11)
+            page.insert_text((72, 110), "Nama Pelaku Usaha", fontsize=11)
+            page.insert_text((320, 110), ": PT TANPA FITZ", fontsize=11)
+            document.save(str(pdf))
+            document.close()
+
+            original = pdf_converter._text_with_fitz
+            pdf_converter._text_with_fitz = lambda *args, **kwargs: (_ for _ in ()).throw(
+                ImportError("pymupdf tidak terpasang")
+            )
+            try:
+                text = pdf_converter.extract_pdf_text(pdf)
+            finally:
+                pdf_converter._text_with_fitz = original
+
+            data = parse_nib_text(text)
+            self.assertEqual(data.nama_perusahaan, "PT TANPA FITZ")
+            self.assertEqual(data.nib, "1234567890123")
 
     def test_text_extraction(self):
         with tempfile.TemporaryDirectory() as tmp:
