@@ -138,6 +138,44 @@ class ParseOssNumberedLayoutTest(unittest.TestCase):
         self.assertEqual(data.nomor_telepon, "021-555")
         self.assertEqual(data.email, "tab@contoh.co.id")
 
+    def test_wrapped_prefix_words_join_without_comma(self):
+        raw = (
+            "1. Nama Pelaku Usaha : PT PREFIX\n"
+            "2. Alamat Kantor : Menara Cakrawala, Jalan M.H. Thamrin Nomor 5A, Desa/Kelurahan\n"
+            "Kebon Sirih, Kec. Menteng, Kota Adm. Jakarta Pusat, Provinsi DKI\n"
+            "Jakarta,\n"
+            "Kode Pos: 10340\n"
+            "No. Telepon : 085710900196\n"
+        )
+        data = parse_nib_text(raw)
+        self.assertEqual(
+            data.alamat_kantor,
+            "Menara Cakrawala, Jalan M.H. Thamrin Nomor 5A, Desa/Kelurahan Kebon Sirih, "
+            "Kec. Menteng, Kota Adm. Jakarta Pusat, Provinsi DKI Jakarta, Kode Pos: 10340",
+        )
+
+    def test_korespondensi_label_and_npwp_stop(self):
+        raw = (
+            "Nama Perusahaan : PT AIZEN INDONESIA\n"
+            "Alamat Kantor/Korespondensi : RUKO BOULEVARD BLOK CC 3D NO. 8 JL.\n"
+            "NIAGA RAYA, PASIRSARI, Kel.\n"
+            "Pasirsari, Kec. Cikarang Selatan, Prov. Jawa Barat\n"
+            "NPWP : 31.812.636.4-413.000\n"
+            "Nomor Telepon : 02189384292\n"
+            "Nomor Fax : -\n"
+            "Email : info@contoh.co.id\n"
+        )
+        data = parse_nib_text(raw)
+        self.assertEqual(
+            data.alamat_kantor,
+            "RUKO BOULEVARD BLOK CC 3D NO. 8 JL. NIAGA RAYA, PASIRSARI, "
+            "Kel. Pasirsari, Kec. Cikarang Selatan, Prov. Jawa Barat",
+        )
+        self.assertNotIn("NPWP", data.alamat_kantor)
+        self.assertNotIn("Korespondensi", data.alamat_kantor)
+        self.assertEqual(data.nomor_telepon, "02189384292")
+        self.assertEqual(data.email, "info@contoh.co.id")
+
     def test_alias_labels(self):
         raw = (
             "Nama Usaha : PT ALIAS\n"

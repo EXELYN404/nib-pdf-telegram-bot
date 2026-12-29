@@ -21,11 +21,20 @@ EMPTY = "-"
 # (kunci, pola regex). Urutan penting: label yang lebih panjang didahulukan.
 _LABELS: tuple[tuple[str, str], ...] = (
     ("nama", r"\bnama\s+(?:pelaku\s+usaha|perusahaan|usaha)\b"),
-    ("alamat", r"\balamat\s+(?:kantor|usaha|perusahaan)\b"),
+    (
+        "alamat",
+        r"\balamat\s+(?:kantor|usaha|perusahaan)(?:\s*/\s*korespondensi)?\b",
+    ),
     ("kode_pos", r"\bkode\s+pos\b"),
     ("telepon", r"\b(?:no\.?\s*telepon|nomor\s+telepon|telepon|telp)\b"),
     ("email", r"\b(?:e-?mail|surel)\b"),
     ("nib", r"\bnomor\s+induk\s+berusaha(?:\s*\(\s*nib\s*)?"),
+    # Label lain yang menandai akhir nilai field, tapi tidak ikut diambil.
+    ("_stop", r"\bnpwp\b"),
+    ("_stop", r"\b(?:no\.?\s*fax|nomor\s+fax)\b"),
+    ("_stop", r"\bkode\s+dan\s+nama\s+kbli\b"),
+    ("_stop", r"\bstatus\s+penanaman\s+modal\b"),
+    ("_stop", r"\bskala\s+usaha\b"),
 )
 
 # Label OSS sering bernomor ("2. Alamat Kantor"); nomornya ikut dimasukkan agar
@@ -39,12 +48,21 @@ _LABEL_RE = re.compile(
 )
 _GROUP_KEYS = {f"g{i}": key for i, (key, _) in enumerate(_LABELS)}
 
-_LEADING_SEPARATORS = re.compile(r"^[\s:：\-–—|.]+")
+_LEADING_SEPARATORS = re.compile(r"^[\s:：\-–—|./]+")
 _SPACES = re.compile(r"[ \t\u00a0\u202f]+")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _PHONE_RE = re.compile(r"(?:\+?62|0)[\d\s().\-]{5,}")
 _NIB_13_RE = re.compile(r"(?<!\d)\d{13}(?!\d)")
 _NIB_GROUPED_RE = re.compile(r"(?<!\d)(?:\d[\s\-]?){12,14}\d(?!\d)")
+# Baris alamat yang berakhir dengan awalan ini lanjut ke baris berikutnya tanpa koma.
+_ADDRESS_PREFIX_RE = re.compile(
+    r"(?:^|[\s,/])(?:"
+    r"desa/kelurahan|kelurahan|desa|kecamatan|kec|kabupaten|kab|kota\s+adm|kota|"
+    r"provinsi\s+dki|provinsi|prov|kel|jl|jalan|nomor|no|rt|rw|blok|komplek|"
+    r"gedung|lantai|unit|kavling|kav|dusun|kampung|gang"
+    r")\.?$",
+    re.IGNORECASE,
+)
 # Footer halaman yang sering ikut terbaca setelah nilai field.
 _FURNITURE_RE = re.compile(
     r"^(?:halaman\b|dokumen\s+ini\b|dicetak\b|sistem\s+oss\b|www\.|\d{1,2}[.)]\s+[A-Z])",
@@ -104,10 +122,12 @@ def _join_lines(chunk: str) -> str:
             continue
         if parts:
             previous = parts[-1]
-            # "Kec." + "Rungkut" harus jadi "Kec. Rungkut", bukan "Kec., Rungkut".
+            # "Kec." + "Rungkut" -> "Kec. Rungkut"; "Desa/Kelurahan" + "Wonorejo"
+            # juga menyambung tanpa koma karena barisnya terpotong.
             separator = (
                 " "
                 if previous.endswith((",", ";", ":", ".", "!", "?"))
+                or _ADDRESS_PREFIX_RE.search(previous)
                 else ", "
             )
             parts[-1] = previous + separator
@@ -133,6 +153,8 @@ def _collect_chunks(text: str) -> dict[str, list[str]]:
     spans = _label_spans(text)
     values: dict[str, list[str]] = {}
     for index, (_, end, key) in enumerate(spans):
+        if key == "_stop":
+            continue
         stop = spans[index + 1][0] if index + 1 < len(spans) else len(text)
         # "Kode Pos" adalah bagian alamat, bukan field terpisah.
         if key == "alamat" and index + 1 < len(spans) and spans[index + 1][2] == "kode_pos":

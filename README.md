@@ -50,7 +50,7 @@ nib-pdf-telegram-bot/
 │   └── nib_parser.py       # parser regex + penyusun caption
 ├── services/
 │   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
-├── tests/                  # 49 uji: parser, pipeline PDF, alur bot (fake API)
+├── tests/                  # 51 uji: parser, pipeline PDF, alur bot (fake API)
 ├── start.sh                # wake-lock, bersihkan temp, auto-restart
 ├── requirements.txt
 ├── .env.example
@@ -179,11 +179,16 @@ Detail lain:
 
 - Label bernomor seperti `1. Nama Pelaku Usaha` dan `2. Alamat Kantor` dikenali
   utuh, jadi nomornya tidak menempel ke nilai field sebelumnya.
+- Label `Alamat Kantor/Korespondensi` dikenali sebagai satu label alamat.
+- Label lain seperti `NPWP`, `Nomor Fax`, `Kode dan Nama KBLI`, `Status Penanaman
+  Modal`, dan `Skala Usaha` menghentikan nilai field tanpa ikut diambil.
 - Pemisah tab (umum pada PDF OSS) dirapikan menjadi spasi.
 - `Kode Pos` dianggap bagian dari alamat, bukan field terpisah.
 - Baris alamat digabung menjadi satu paragraf; koma hanya ditambahkan bila baris
-  sebelumnya belum berakhir dengan tanda baca, sehingga `Kec.` + `Rungkut`
-  menjadi `Kec. Rungkut` (bukan `Kec., Rungkut`).
+  sebelumnya belum berakhir dengan tanda baca atau kata awalan alamat
+  (`Desa/Kelurahan`, `Provinsi`, `Provinsi DKI`, `Jalan`, `Nomor`, `Blok`, dst.).
+  Jadi `Kec.` + `Rungkut` menjadi `Kec. Rungkut`, dan `Desa/Kelurahan` +
+  `Wonorejo` menjadi `Desa/Kelurahan Wonorejo` (bukan `Desa/Kelurahan, Wonorejo`).
 - NIB dicari 13 digit; bila PDF menulis `1234 5678 9012 3`, spasi dihapus.
 - Footer halaman seperti `Halaman 1 dari 3`, `Dokumen ini dicetak ...`, atau
   baris bernomor bagian lain diabaikan, jadi tidak ikut masuk ke nilai field.
@@ -236,7 +241,7 @@ menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
 python -m unittest discover -s tests -t .
 ```
 
-49 uji tanpa jaringan:
+51 uji tanpa jaringan:
 
 - `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
   variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.
