@@ -14,6 +14,7 @@ import gc
 import html
 import importlib.util
 import logging
+import re
 import shutil
 import sys
 import time
@@ -27,6 +28,8 @@ try:  # psutil tidak bisa dikompilasi di Termux/Android; status tetap jalan tanp
 except ImportError:  # pragma: no cover - tergantung platform
     psutil = None  # type: ignore[assignment]
 
+from PIL import Image
+
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
@@ -39,9 +42,20 @@ from parser.nib_parser import (
     NIBData,
     build_caption,
     build_data_text,
+    EMPTY,
     parse_nib_text,
 )
-from services.authenticity import FAIL, OK, WARN, NibHistory, analyze, read_pdf_metadata
+from services import ocr
+from services.authenticity import (
+    FAIL,
+    INFO,
+    OK,
+    WARN,
+    Check,
+    NibHistory,
+    analyze,
+    read_pdf_metadata,
+)
 from services.duplicates import DuplicateTracker, SeenDocument, file_digest
 from services.image_forensics import analyze_image
 from services.pdf_converter import (
@@ -90,6 +104,7 @@ class Artifact:
     nib: str
     created: float
     user_id: int
+    raw_text: str = ""
 
 
 @dataclass
@@ -138,13 +153,17 @@ CONVERT_TEXT = (
     "1. Ketuk ikon lampiran 📎 lalu pilih <b>Dokumen</b>.\n"
     "2. Pilih satu atau beberapa file <b>.pdf</b> sekaligus (batch).\n"
     "3. Bot mengirim foto JPEG 300 DPI + caption data NIB.\n\n"
+    "Foto NIB juga bisa: kirim sebagai foto atau Dokumen gambar. Bot membaca "
+    "teksnya dengan OCR lokal (Tesseract) lalu menyusun caption yang sama "
+    "persis seperti dari PDF. Bila OCR belum terpasang, bot meminta PDF.\n\n"
     "Setiap file diproses berurutan agar RAM server tetap aman. "
-    "Anda tidak perlu menekan tombol apa pun — cukup kirim PDF-nya."
+    "Anda tidak perlu menekan tombol apa pun — cukup kirim dokumennya."
 )
 
 GUIDE_TEXT = (
     "<b>📖 Cara Penggunaan</b>\n\n"
-    "1. Kirim file PDF NIB dari OSS ke chat ini (bisa banyak sekaligus).\n"
+    "1. Kirim file PDF NIB dari OSS ke chat ini (bisa banyak sekaligus), "
+    "atau kirim foto NIB — caption-nya sama.\n"
     "2. Tunggu status <i>Memproses dokumen NIB…</i>.\n"
     "3. Hasil berupa <b>foto JPEG 300 DPI</b> dengan caption:\n"
     "<blockquote>Nama Perusahaan | PT CONTOH JAYA\n"
@@ -155,7 +174,9 @@ GUIDE_TEXT = (
     "4. Gunakan tombol di bawah foto:\n"
     "• <b>📋 Salin Teks Data</b> — data bersih siap copy.\n"
     "• <b>🖼️ Unduh JPEG Asli (HD)</b> — file 300 DPI tanpa kompresi.\n"
-    "• <b>🏠 Menu Utama</b> — kembali ke dashboard.\n\n"
+    "• <b>🏠 Menu Utama</b> — kembali ke dashboard.\n"
+    "Pada foto, tombol <b>🔎 Cek Keaslian Hasil OCR</b> langsung menilai "
+    "dokumen dari teks yang terbaca.\n\n"
     "Field yang tidak ada di PDF akan ditulis <code>-</code>. "
     "Hanya halaman 1 yang dikonversi; data tetap dibaca dari tiga halaman "
     "pertama.\n\n"
@@ -209,9 +230,9 @@ VERIFY_TEXT = (
     "<b>📄 PDF</b> — diperiksa penuh: NIB 13 digit, konsistensi NIB, penanda "
     "dokumen OSS, field, provinsi, kode pos, telepon, email, placeholder, "
     "dan riwayat NIB dengan nama berbeda.\n\n"
-    "<b>🖼️ Foto</b> — diperiksa metadata EXIF, aplikasi penyunting, rasio A4, "
-    "resolusi, dan pola kompresi (ELA). Angka NIB <b>tidak</b> dibaca dari "
-    "foto karena OCR butuh model.\n\n"
+    "<b>🖼️ Foto</b> — bila OCR lokal (Tesseract) terpasang, teks foto dibaca "
+    "dan diperiksa sama seperti PDF. Bila tidak, bot hanya memeriksa metadata "
+    "EXIF, aplikasi penyunting, rasio A4, resolusi, dan indikator kompresi.\n\n"
     "Hasilnya <b>bukan bukti registrasi</b> di OSS. Verifikasi resmi tetap "
     "di oss.go.id (tombol tersedia di laporan).\n\n"
     "Tekan tombol di bawah, lalu kirim PDF atau foto NIB."
@@ -227,10 +248,21 @@ VERIFY_EXPIRED_TEXT = (
     "PDF sementara hanya disimpan 15 menit. Kirim ulang PDF lewat menu "
     "<b>🔎 Cek Keaslian NIB</b>."
 )
-PHOTO_HINT_TEXT = (
-    "ℹ️ <b>Foto hanya dipakai untuk cek keaslian</b>\n\n"
-    "Untuk mengubah dokumen menjadi JPEG 300 DPI, kirim file <b>PDF</b>. "
-    "Kalau ingin memeriksa foto NIB, buka <b>🔎 Cek Keaslian NIB</b> dulu."
+PHOTO_NO_OCR_TEXT = (
+    "<b>🖼️ Foto butuh OCR lokal</b>\n\n"
+    "Caption data dibaca dari teks dokumen. Untuk foto, bot memakai OCR lokal "
+    "(Tesseract) yang berjalan tanpa jaringan dan tanpa layanan AI, dan di "
+    "server ini OCR belum terpasang:\n"
+    "<code>pkg install tesseract tesseract-data-ind</code> — Termux\n"
+    "<code>apt install tesseract-ocr tesseract-ocr-ind</code> — Debian\n"
+    "<code>pip install pytesseract</code>\n\n"
+    "Sementara itu kirim <b>PDF</b> NIB, atau buka <b>🔎 Cek Keaslian NIB</b> "
+    "untuk memeriksa metadata foto."
+)
+PHOTO_UNREADABLE_TEXT = (
+    "<b>⚠️ Data NIB tidak terbaca dari foto</b>\n\n"
+    "Coba foto yang lebih terang, tegak, dan memenuhi bingkai, atau kirim PDF "
+    "NIB aslinya. Caption data hanya bisa disusun dari teks yang terbaca."
 )
 PHOTO_CHECKING_TEXT = "⏳ Memeriksa foto NIB..."
 PHOTO_ERROR_TEXT = (
@@ -794,14 +826,24 @@ def build_report_html(report) -> str:
     return "\n".join(lines)[:4000]
 
 
-def build_photo_html(report) -> str:
+def image_size(path: Path) -> tuple[int, int, str]:
+    try:
+        with Image.open(path) as image:
+            return image.width, image.height, (image.format or "")
+    except Exception:
+        return 0, 0, ""
+
+
+def build_photo_html(report, size: tuple[int, int, str] = (0, 0, "")) -> str:
+    width, height, fmt = size or (0, 0, "")
     lines = [
         "<b>🔎 Hasil Cek Foto NIB</b>",
         f"Status: <b>{html.escape(report.title)}</b>",
         f"Skor: <b>{report.score}/100</b>",
-        f"Gambar: {report.width}×{report.height} {report.fmt}",
-        "",
     ]
+    if width and height:
+        lines.append(f"Gambar: {width}×{height} {fmt}")
+    lines.append("")
     lines.extend(
         f"{REPORT_ICONS.get(check.level, '•')} {html.escape(check.text)}"
         for check in report.checks
@@ -811,18 +853,20 @@ def build_photo_html(report) -> str:
     return "\n".join(lines)[:4000]
 
 
-def build_photo_caption(report) -> str:
+def build_photo_caption(report, size: tuple[int, int, str] = (0, 0, "")) -> str:
     """Caption foto balasan. Bila kepanjangan, baris info dibuang lebih dulu."""
-    full = build_photo_html(report)
+    full = build_photo_html(report, size)
     if len(full) <= CAPTION_LIMIT:
         return full
+    width, height, fmt = size or (0, 0, "")
     lines = [
         "<b>🔎 Hasil Cek Foto NIB</b>",
         f"Status: <b>{html.escape(report.title)}</b>",
         f"Skor: <b>{report.score}/100</b>",
-        f"Gambar: {report.width}×{report.height} {report.fmt}",
-        "",
     ]
+    if width and height:
+        lines.append(f"Gambar: {width}×{height} {fmt}")
+    lines.append("")
     lines.extend(
         f"{REPORT_ICONS.get(check.level, '•')} {html.escape(check.text)}"
         for check in report.checks
@@ -843,11 +887,17 @@ async def run_photo_check(
     image_path: Path,
     file_name: str,
     compressed: bool,
+    text: str = "",
 ) -> None:
-    """Analisis foto NIB: metadata + geometri + ELA, tanpa membaca teks."""
+    """Nilai foto NIB. Teks hasil OCR dipakai bila ada, jika tidak metadata saja."""
     VMODE.pop(user_id, None)
     await bot.send_chat_action(chat_id, ChatAction.TYPING)
-    report = await asyncio.to_thread(analyze_image, image_path, compressed)
+    if text.strip():
+        data = parse_nib_text(text)
+        report = await asyncio.to_thread(analyze, text, data)
+        report.checks.insert(0, Check(INFO, "Teks dibaca dari foto dengan OCR lokal (Tesseract)"))
+    else:
+        report = await asyncio.to_thread(analyze_image, image_path, compressed)
     token = uuid.uuid4().hex[:12]
     VJOBS[token] = VerifyJob(
         token=token,
@@ -865,12 +915,13 @@ async def run_photo_check(
     STATS.users.add(user_id)
     with contextlib.suppress(Exception):
         await status_message.delete()
+    size = await asyncio.to_thread(image_size, image_path)
     markup = kb.photo_report_kb(token, config.OSS_CHECK_URL)
     try:
         await bot.send_photo(
             chat_id,
             FSInputFile(image_path),
-            caption=build_photo_caption(report),
+            caption=build_photo_caption(report, size),
             reply_markup=markup,
             parse_mode=ParseMode.HTML,
         )
@@ -878,11 +929,60 @@ async def run_photo_check(
         log.warning("send_photo laporan ditolak (%s), mengirim sebagai teks", exc)
         await bot.send_message(
             chat_id,
-            build_photo_html(report),
+            build_photo_html(report, size),
             reply_markup=markup,
             parse_mode=ParseMode.HTML,
         )
     log.info("cek foto: %s (skor %s, %s)", file_name, report.score, report.verdict)
+
+
+async def run_photo_convert(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    status_message: Message,
+    job_dir: Path,
+    image_path: Path,
+    file_name: str,
+    text: str,
+) -> None:
+    """Foto -> caption data yang sama persis dengan jalur PDF (butuh OCR)."""
+    data = parse_nib_text(text or "")
+    nib_ok = bool(re.fullmatch(r"\d{13}", data.nib or ""))
+    name_ok = bool(data.nama_perusahaan and data.nama_perusahaan.strip() != EMPTY)
+    if not (nib_ok or name_ok):
+        STATS.failures += 1
+        with contextlib.suppress(Exception):
+            await status_message.delete()
+        shutil.rmtree(job_dir, ignore_errors=True)
+        await bot.send_message(
+            chat_id,
+            PHOTO_UNREADABLE_TEXT,
+            reply_markup=kb.home_only_kb(),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    caption = build_caption(
+        data,
+        soft_limit=config.CAPTION_SOFT_LIMIT,
+        hard_limit=config.CAPTION_HARD_LIMIT,
+    )
+    token = uuid.uuid4().hex[:12]
+    ARTIFACTS[token] = Artifact(
+        path=image_path,
+        data_text=build_data_text(data),
+        nib=data.nib,
+        created=time.time(),
+        user_id=user_id,
+        raw_text=text,
+    )
+    STATS.conversions += 1
+    STATS.users.add(user_id)
+    with contextlib.suppress(Exception):
+        await status_message.delete()
+    await send_page(bot, chat_id, image_path, caption, kb.photo_result_kb(token))
+    log.info("konversi foto: %s (NIB %s)", file_name, data.nib or "-")
 
 
 async def run_verification(
@@ -948,6 +1048,7 @@ async def handle_image(
     file,
     file_name: str,
     compressed: bool,
+    verify: bool,
 ) -> None:
     user_id = message.from_user.id
     if not rate_limit_ok(user_id):
@@ -956,8 +1057,11 @@ async def handle_image(
     if USER_PENDING[user_id] >= config.PER_USER_JOBS:
         await message.reply(RATE_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
         return
+    if not verify and not ocr.available():
+        await message.reply(PHOTO_NO_OCR_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
+        return
 
-    status_message = await message.reply(PHOTO_CHECKING_TEXT)
+    status_message = await message.reply(PHOTO_CHECKING_TEXT if verify else PROCESSING_TEXT)
     job_dir = config.TEMP_DIR / uuid.uuid4().hex
     suffix = Path(file_name).suffix.lower() or ".jpg"
     image_path = job_dir / f"foto{suffix}"
@@ -974,19 +1078,43 @@ async def handle_image(
         await message.reply(PHOTO_ERROR_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
         return
 
-    await run_photo_check(
-        bot, message.chat.id, user_id, status_message, job_dir, image_path, file_name, compressed
-    )
+    text = ""
+    if ocr.available():
+        try:
+            text = await asyncio.to_thread(ocr.image_to_text, image_path)
+        except Exception:
+            log.exception("OCR gagal untuk %s", file_name)
+
+    if verify:
+        await run_photo_check(
+            bot,
+            message.chat.id,
+            user_id,
+            status_message,
+            job_dir,
+            image_path,
+            file_name,
+            compressed,
+            text,
+        )
+    else:
+        await run_photo_convert(
+            bot, message.chat.id, user_id, status_message, job_dir, image_path, file_name, text
+        )
 
 
 @router.message(F.photo)
 async def on_photo(message: Message, bot: Bot) -> None:
     if message.from_user is None or not message.photo:
         return
-    if not verify_mode_active(message.from_user.id):
-        await message.reply(PHOTO_HINT_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
-        return
-    await handle_image(message, bot, message.photo[-1], "foto.jpg", compressed=True)
+    await handle_image(
+        message,
+        bot,
+        message.photo[-1],
+        "foto.jpg",
+        compressed=True,
+        verify=verify_mode_active(message.from_user.id),
+    )
 
 
 @router.message(F.document)
@@ -999,13 +1127,14 @@ async def on_document(message: Message, bot: Bot) -> None:
     user_id = message.from_user.id
     is_pdf = looks_like_pdf(document.file_name, document.mime_type)
     if not is_pdf:
-        if looks_like_image(document.file_name, document.mime_type) and verify_mode_active(user_id):
+        if looks_like_image(document.file_name, document.mime_type):
             await handle_image(
                 message,
                 bot,
                 document,
                 file_name or "foto.jpg",
                 compressed=False,
+                verify=verify_mode_active(user_id),
             )
             return
         await message.reply(NOT_PDF_TEXT, reply_markup=kb.home_only_kb(), parse_mode=ParseMode.HTML)
@@ -1139,6 +1268,44 @@ async def on_verify_copy(callback: CallbackQuery) -> None:
         return
     await callback.answer()
     await callback.bot.send_message(job.chat_id, job.report_text, reply_markup=kb.copy_text_kb())
+
+
+@router.callback_query(F.data.startswith(kb.ARTIFACT_VERIFY_PREFIX))
+async def on_verify_artifact(callback: CallbackQuery, bot: Bot) -> None:
+    token = (callback.data or "").removeprefix(kb.ARTIFACT_VERIFY_PREFIX)
+    artifact = ARTIFACTS.get(token)
+    if (
+        artifact is None
+        or artifact.user_id != callback.from_user.id
+        or not artifact.raw_text
+        or not artifact.path.exists()
+    ):
+        await callback.answer("Data kedaluwarsa, kirim ulang fotonya", show_alert=True)
+        return
+    await callback.answer("Memeriksa...")
+    data = parse_nib_text(artifact.raw_text)
+    report = await asyncio.to_thread(analyze, artifact.raw_text, data)
+    report.checks.insert(0, Check(INFO, "Teks dibaca dari foto dengan OCR lokal (Tesseract)"))
+    vtoken = uuid.uuid4().hex[:12]
+    VJOBS[vtoken] = VerifyJob(
+        token=vtoken,
+        user_id=callback.from_user.id,
+        chat_id=callback.message.chat.id,
+        job_dir=artifact.path.parent,
+        pdf_path=artifact.path,
+        file_name=artifact.path.name,
+        digest="",
+        report_text=report.as_text(),
+        created=time.time(),
+        kind="photo",
+    )
+    STATS.verifications += 1
+    await bot.send_message(
+        callback.message.chat.id,
+        build_report_html(report),
+        reply_markup=kb.verify_report_kb(vtoken, config.OSS_CHECK_URL),
+        parse_mode=ParseMode.HTML,
+    )
 
 
 @router.callback_query(F.data.startswith(kb.VERIFY_GO_PREFIX))

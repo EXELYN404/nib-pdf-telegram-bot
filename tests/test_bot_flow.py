@@ -13,6 +13,7 @@ import json
 import tempfile
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -447,8 +448,8 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                     document={
                         "file_id": "x",
                         "file_unique_id": "y",
-                        "file_name": "foto.jpg",
-                        "mime_type": "image/jpeg",
+                        "file_name": "dokumen.docx",
+                        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                         "file_size": 10,
                     },
                 )
@@ -622,6 +623,9 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_photo_check_in_verify_mode(self) -> None:
         self.fake.pdf_bytes = make_image_bytes()
+        patcher = mock.patch.object(self.bot_module.ocr, "available", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         await self.feed(self.callback_update("verify:start", message_id=70, text="menu"))
 
         photo_message = self.user_message(71)
@@ -653,8 +657,19 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(button["callback_data"] == "verify:start" for button in buttons))
         self.assertTrue(any(button.get("url") for button in buttons))
 
-    async def test_photo_outside_verify_mode_gets_hint(self) -> None:
+    async def test_photo_convert_uses_same_caption_as_pdf(self) -> None:
+        text = "\n".join(OSS_LINES)
         self.fake.pdf_bytes = make_image_bytes()
+        for target, value in (
+            ("available", lambda: True),
+            ("image_to_text", lambda path, *a, **k: text),
+        ):
+            patcher = mock.patch.object(
+                self.bot_module.ocr, target, value if target == "available" else value
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
         photo_message = self.user_message(72)
         photo_message["photo"] = [
             {
@@ -666,11 +681,107 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
             }
         ]
         await self.feed(self.message_update(photo_message))
-        hint = self.fake.last("sendMessage")
-        self.assertIn("Foto hanya dipakai untuk cek keaslian", hint["text"])
+
+        sent = next(f for f in self.fake.calls("sendPhoto") if f.get("caption"))
+        expected = self.bot_module.build_caption(
+            self.bot_module.parse_nib_text(text),
+            soft_limit=self.bot_module.config.CAPTION_SOFT_LIMIT,
+            hard_limit=self.bot_module.config.CAPTION_HARD_LIMIT,
+        )
+        self.assertEqual(sent["caption"], expected)
+        self.assertIn("8120013201792", sent["caption"])
+
+        buttons = [
+            button
+            for row in json.loads(sent["reply_markup"])["inline_keyboard"]
+            for button in row
+        ]
+        self.assertTrue(any((b.get("callback_data") or "").startswith("verify:data:") for b in buttons))
+
+    async def test_photo_convert_without_ocr_explains_install(self) -> None:
+        patcher = mock.patch.object(self.bot_module.ocr, "available", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.fake.pdf_bytes = make_image_bytes()
+
+        photo_message = self.user_message(75)
+        photo_message["photo"] = [
+            {
+                "file_id": "photo-file",
+                "file_unique_id": "photo-unique",
+                "width": 1240,
+                "height": 1754,
+                "file_size": 1000,
+            }
+        ]
+        await self.feed(self.message_update(photo_message))
+        reply = self.fake.last("sendMessage")
+        self.assertIn("butuh OCR lokal", reply["text"])
+        self.assertIn("tesseract", reply["text"])
+
+    async def test_photo_convert_unreadable_text(self) -> None:
+        self.fake.pdf_bytes = make_image_bytes()
+        patchers = [
+            mock.patch.object(self.bot_module.ocr, "available", return_value=True),
+            mock.patch.object(
+                self.bot_module.ocr, "image_to_text", lambda path, *a, **k: "teks acak"
+            ),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        photo_message = self.user_message(76)
+        photo_message["photo"] = [
+            {
+                "file_id": "photo-file",
+                "file_unique_id": "photo-unique",
+                "width": 1240,
+                "height": 1754,
+                "file_size": 1000,
+            }
+        ]
+        await self.feed(self.message_update(photo_message))
+        reply = self.fake.last("sendMessage")
+        self.assertIn("tidak terbaca dari foto", reply["text"])
+
+    async def test_photo_verify_uses_ocr_text(self) -> None:
+        text = "\n".join(OSS_LINES)
+        self.fake.pdf_bytes = make_image_bytes()
+        patchers = [
+            mock.patch.object(self.bot_module.ocr, "available", return_value=True),
+            mock.patch.object(
+                self.bot_module.ocr, "image_to_text", lambda path, *a, **k: text
+            ),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        await self.feed(self.callback_update("verify:start", message_id=77, text="menu"))
+        photo_message = self.user_message(78)
+        photo_message["photo"] = [
+            {
+                "file_id": "photo-file",
+                "file_unique_id": "photo-unique",
+                "width": 1240,
+                "height": 1754,
+                "file_size": 1000,
+            }
+        ]
+        await self.feed(self.message_update(photo_message))
+
+        report = next(
+            f for f in self.fake.calls("sendPhoto") if "Hasil Cek Foto NIB" in f.get("caption", "")
+        )
+        self.assertIn("NIB 13 digit: 8120013201792", report["caption"])
+        self.assertIn("OCR lokal", report["caption"])
 
     async def test_image_document_in_verify_mode_is_checked(self) -> None:
         self.fake.pdf_bytes = make_image_bytes()
+        patcher = mock.patch.object(self.bot_module.ocr, "available", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         await self.feed(self.callback_update("verify:start", message_id=73, text="menu"))
         document = {
             "file_id": "img-file",

@@ -18,6 +18,7 @@ VERIFY = "menu:verify"
 VERIFY_START = "verify:start"
 VERIFY_GO_PREFIX = "verify:go:"
 VERIFY_COPY_PREFIX = "verify:copy:"
+ARTIFACT_VERIFY_PREFIX = "verify:data:"
 CLOSE = "ui:close"
 
 
@@ -93,6 +94,14 @@ def verify_report_kb(token: str, oss_url: str) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="🌐 Cek Resmi di OSS", url=oss_url)],
             [InlineKeyboardButton(text="🏠 Menu Utama", callback_data=HOME)],
         ]
+    )
+
+
+def photo_result_kb(token: str) -> InlineKeyboardMarkup:
+    return _keyboard(
+        (("📋 Salin Teks Data", f"{COPY_PREFIX}{token}"),),
+        (("🔎 Cek Keaslian Hasil OCR", f"{ARTIFACT_VERIFY_PREFIX}{token}"),),
+        (("🏠 Menu Utama", HOME),),
     )
 
 

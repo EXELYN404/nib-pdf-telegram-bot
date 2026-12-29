@@ -9,6 +9,11 @@ python-dotenv
 #   pkg install python-psutil
 psutil; sys_platform != "android"
 
+# Opsional (foto -> caption data): OCR lokal dengan Tesseract, tanpa jaringan.
+# Termux : pkg install tesseract tesseract-data-ind && pip install pytesseract
+# Debian : apt install tesseract-ocr tesseract-ocr-ind && pip install pytesseract
+# pytesseract
+
 # Opsional (fallback render/ekstraksi bila poppler tidak tersedia):
 # PyMuPDF
 # pdfplumber

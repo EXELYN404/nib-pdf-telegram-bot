@@ -38,11 +38,10 @@ NOMOR INDUK BERUSAHA (NIB) 1234567890123
   NIB, Sertifikat Standar, Izin, PB-UMKU, SIUP) lalu hanya menuntut penanda yang
   relevan. Skor 0–100 + verdict. Semua deterministik: tanpa AI, tanpa model,
   tanpa API.
-- **Foto juga diterima**: kirim foto NIB (atau gambar sebagai Dokumen) di mode
-  cek keaslian. Bot membalas **foto + caption laporan dalam satu pesan**
-  (caption dipangkas ke batas 1024 karakter Telegram). Yang diperiksa:
-  metadata EXIF, aplikasi penyunting, rasio A4, resolusi, dan indikator
-  kompresi (ELA). Tanpa OCR, jadi angka NIB tidak dibaca dari foto.
+- **Foto juga diterima, caption-nya sama**: kirim foto NIB (atau gambar sebagai
+  Dokumen). Bot membaca teksnya dengan **OCR lokal Tesseract** (tanpa jaringan,
+  tanpa layanan AI) lalu menyusun caption dengan fungsi yang sama seperti jalur
+  PDF — hasilnya identik. Bila Tesseract tidak terpasang, bot meminta PDF.
 - **UI 100% tombol**: menu utama, panduan, status server real-time (antrean, RAM,
   uptime, mesin render), serta tombol **Salin Teks Data**, **Unduh JPEG Asli (HD)**,
   dan **Menu Utama** di setiap hasil.
@@ -68,7 +67,7 @@ nib-pdf-telegram-bot/
 │   ├── authenticity.py     # aturan cek keaslian dokumen NIB (tanpa AI)
 │   ├── duplicates.py       # hash SHA-256 + pelacak PDF duplikat
 │   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
-├── tests/                  # 97 uji: parser, pipeline PDF, alur bot (fake API)
+├── tests/                  # 104 uji: parser, pipeline PDF, alur bot (fake API)
 ├── start.sh                # wake-lock, bersihkan temp, auto-restart
 ├── requirements.txt
 ├── .env.example
@@ -235,10 +234,42 @@ OSS lain)** (≥ 75), **⚠️ Perlu dicek manual** (50–79), **❌ Tidak seper
 OSS** (ada temuan fatal atau skor < 50), dan **❔ Tidak bisa dinilai** untuk PDF
 hasil scan tanpa lapisan teks.
 
-### Kalau yang dikirim foto, bukan PDF
+### Foto: OCR lokal agar caption sama persis
 
-Membaca angka dari gambar butuh OCR (model), jadi foto **tidak** dianalisis
-isinya. Yang diperiksa hanya hal yang bisa dihitung tanpa model:
+Caption data disusun dari teks dokumen. Untuk foto, teks dibaca dengan
+**Tesseract** lewat `pytesseract` — berjalan lokal, tanpa jaringan, tanpa
+layanan AI. Hasil OCR masuk ke parser yang sama, lalu `build_caption()`
+menyusun caption yang sama persis seperti dari PDF:
+
+```
+Nama Perusahaan | PT MERDEKA INTI PERSADA
+Alamat Kantor | JL. SATRIA X NO. 24 LT. 2, Desa/Kelurahan Jelambar, ...
+Nomor Telepon | 0213853112
+Email | merdekaintip@yahoo.com
+NOMOR INDUK BERUSAHA (NIB) 9120302530439
+```
+
+Pasang sekali saja:
+
+```bash
+# Termux
+pkg install tesseract tesseract-data-ind
+pip install pytesseract
+
+# Debian/Ubuntu
+sudo apt install tesseract-ocr tesseract-ocr-ind
+pip install pytesseract
+```
+
+Tanpa Tesseract, bot tetap jalan: mode cek keaslian memakai pemeriksaan
+metadata, dan mode konversi membalas petunjuk pemasangan (bukan caption kosong).
+
+Bila OCR terpasang tetapi teks tidak terbaca (foto gelap/miring), bot membalas
+"data NIB tidak terbaca" dan menyarankan PDF atau foto yang lebih jelas.
+Di laporan foto ada tombol **🔎 Cek Keaslian Hasil OCR** yang menilai dokumen
+dari teks hasil OCR tanpa mengirim ulang.
+
+Pemeriksaan metadata (hanya dipakai bila OCR tidak tersedia):
 
 | Pemeriksaan foto | Efek |
 |---|---|
@@ -353,7 +384,7 @@ menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
 python -m unittest discover -s tests -t .
 ```
 
-97 uji tanpa jaringan:
+104 uji tanpa jaringan:
 
 - `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
   variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.
