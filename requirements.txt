@@ -3,7 +3,11 @@ pdf2image
 pypdf
 Pillow
 python-dotenv
-psutil
+
+# psutil gagal dikompilasi di Termux/Android: lewati otomatis di sana.
+# Status server tetap jalan lewat /proc. Di Termux bisa juga:
+#   pkg install python-psutil
+psutil; sys_platform != "android"
 
 # Opsional (fallback render/ekstraksi bila poppler tidak tersedia):
 # PyMuPDF

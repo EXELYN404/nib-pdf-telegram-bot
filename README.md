@@ -48,7 +48,7 @@ nib-pdf-telegram-bot/
 │   └── nib_parser.py       # parser regex + penyusun caption
 ├── services/
 │   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
-├── tests/                  # 36 uji: parser, pipeline PDF, alur bot (fake API)
+├── tests/                  # 41 uji: parser, pipeline PDF, alur bot (fake API)
 ├── start.sh                # wake-lock, bersihkan temp, auto-restart
 ├── requirements.txt
 ├── .env.example
@@ -60,6 +60,8 @@ nib-pdf-telegram-bot/
 ```bash
 pkg update && pkg upgrade -y
 pkg install python poppler libjpeg-turbo git -y
+# opsional, agar status RAM lebih akurat (psutil tidak bisa dikompilasi di Android)
+pkg install python-psutil
 
 git clone https://github.com/EXELYN404/nib-pdf-telegram-bot.git
 cd nib-pdf-telegram-bot
@@ -74,6 +76,9 @@ Catatan Termux:
 
 - `poppler` menyediakan `pdftoppm` yang dipakai `pdf2image`. Tanpa poppler, bot
   memakai `PyMuPDF` jika terpasang (`pip install PyMuPDF`).
+- `psutil` **tidak** dipasang di Android (gagal build: `platform android is not
+  supported`). Bot tetap jalan: status RAM dibaca langsung dari `/proc`. Kalau
+  ingin angka persen yang lebih akurat, `pkg install python-psutil`.
 - Bila `Pillow` gagal dikompilasi, pakai paket siap-pakai:
   `pkg install python-pillow`, atau tambah `pkg install libjpeg-turbo libpng`.
 - `termux-wake-lock` sudah tersedia dari paket dasar Termux. Kalau tidak ada,
@@ -196,7 +201,8 @@ Semua di `config.py`:
 ## Status server
 
 Tombol **📊 Status Server** menampilkan antrean aktif (`x/2`), jumlah yang
-menunggu, RAM proses dan RAM sistem (psutil), uptime, mesin render yang dipakai
+menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
+`/proc`), uptime, mesin render yang dipakai
 (poppler/PyMuPDF), total konversi, jumlah pengguna, serta ukuran file sementara.
 
 ## Troubleshooting
@@ -210,6 +216,8 @@ menunggu, RAM proses dan RAM sistem (psutil), uptime, mesin render yang dipakai
 | RAM penuh | Turunkan `MAX_PAGES`, biarkan `MAX_CONCURRENT_JOBS=2`, cek `temp/` |
 | Bot mati saat layar mati | Jalankan lewat `./start.sh`; izinkan Termux di pengaturan baterai |
 | `File terlalu besar` | Bot API membatasi unduhan 20 MB; kompres PDF dulu |
+| `psutil ... platform android is not supported` | Normal di Termux; `psutil` dilewati otomatis. Status RAM memakai `/proc`. Opsional: `pkg install python-psutil` |
+| `Dependensi Python belum lengkap` | `pip install -r requirements.txt` di folder proyek |
 
 ## Pengujian
 
@@ -217,7 +225,7 @@ menunggu, RAM proses dan RAM sistem (psutil), uptime, mesin render yang dipakai
 python -m unittest discover -s tests -t .
 ```
 
-36 uji tanpa jaringan:
+41 uji tanpa jaringan:
 
 - `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
   variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.
@@ -226,7 +234,8 @@ python -m unittest discover -s tests -t .
 - `tests/test_bot_flow.py` — server Bot API **tiruan** lokal: `/start`, menu,
   status, kirim PDF, caption + 3 tombol, hapus status, salin teks, unduh HD,
   menu dari pesan foto, file non-PDF, token kedaluwarsa.
-- `tests/test_bot_helpers.py` — keyboard, rate-limit, pembersihan `temp/`.
+- `tests/test_bot_helpers.py` — keyboard, rate-limit, pembersihan `temp/`,
+  serta fallback status RAM tanpa psutil (parsing `/proc`).
 
 ## Keamanan
 

@@ -13,7 +13,7 @@ else
 fi
 
 mkdir -p temp
-find temp -mindepth 1 -delete 2>/dev/null
+find temp -mindepth 1 ! -name '.gitkeep' -delete 2>/dev/null
 
 if [ -f .env ]; then
   set -a
@@ -22,10 +22,21 @@ if [ -f .env ]; then
   set +a
 fi
 
+if ! python -c "import aiogram, pdf2image, pypdf, PIL, dotenv" >/dev/null 2>&1; then
+  echo "[start.sh] Dependensi Python belum lengkap."
+  echo "           Jalankan: pip install -r requirements.txt"
+  echo "           (opsional di Termux: pkg install python-psutil)"
+  exit 1
+fi
+
 while true; do
   echo "[start.sh] $(date '+%Y-%m-%d %H:%M:%S') menjalankan bot..."
   python bot.py
   code=$?
+  if [ "$code" -eq 2 ]; then
+    echo "[start.sh] BOT_TOKEN belum diisi. Berhenti; isi .env lalu jalankan lagi."
+    exit 2
+  fi
   echo "[start.sh] bot berhenti (exit $code). Restart dalam 5 detik... (Ctrl+C untuk keluar)"
   sleep 5
 done

@@ -14,13 +14,18 @@ import gc
 import importlib.util
 import logging
 import shutil
+import sys
 import time
 import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import psutil
+try:  # psutil tidak bisa dikompilasi di Termux/Android; status tetap jalan tanpa itu
+    import psutil  # type: ignore
+except ImportError:  # pragma: no cover - tergantung platform
+    psutil = None  # type: ignore[assignment]
+
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
@@ -188,20 +193,91 @@ def temp_usage() -> tuple[int, int]:
     return files, size
 
 
+def read_rss_bytes(path: str = "/proc/self/status") -> int | None:
+    """Baca VmRSS dari /proc sebagai fallback tanpa psutil."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def read_meminfo(path: str = "/proc/meminfo") -> tuple[int, int] | None:
+    """Kembalikan (total, tersedia) byte dari /proc/meminfo."""
+    total = available = 0
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                if parts[0] == "MemTotal:":
+                    total = int(parts[1]) * 1024
+                elif parts[0] == "MemAvailable:":
+                    available = int(parts[1]) * 1024
+                if total and available:
+                    break
+    except (OSError, ValueError, IndexError):
+        return None
+    if total <= 0:
+        return None
+    return total, available
+
+
+def memory_stats() -> dict[str, float | None]:
+    """RAM proses + sistem; pakai psutil bila ada, kalau tidak baca /proc."""
+    rss = percent = total = used = None
+    if psutil is not None:
+        try:
+            process = psutil.Process()
+            rss = float(process.memory_info().rss)
+            percent = float(process.memory_percent())
+            vm = psutil.virtual_memory()
+            total, used = float(vm.total), float(vm.used)
+        except Exception:
+            rss = percent = total = used = None
+    if rss is None:
+        rss = read_rss_bytes()
+    if total is None:
+        meminfo = read_meminfo()
+        if meminfo:
+            total = meminfo[0]
+            used = max(total - meminfo[1], 0)
+    if percent is None and rss and total:
+        percent = rss / total * 100
+    return {"rss": rss, "percent": percent, "total": total, "used": used}
+
+
 def build_status_text() -> str:
-    process = psutil.Process()
-    rss = process.memory_info().rss
-    vm = psutil.virtual_memory()
+    mem = memory_stats()
+    rss, percent = mem["rss"], mem["percent"]
+    total, used = mem["total"], mem["used"]
     files, size = temp_usage()
     uptime = format_duration(time.monotonic() - START_TIME)
     ready = "✅ Siap" if render_engine() != "❌ tidak tersedia" else "⚠️ Perlu poppler"
+
+    if rss is not None:
+        ram_line = f"<b>RAM proses</b>: {rss / 1024 / 1024:.1f} MB"
+        if percent is not None:
+            ram_line += f" ({percent:.0f}%)"
+    else:
+        ram_line = "<b>RAM proses</b>: n/a"
+    if total:
+        ram_line += (
+            f"\n<b>RAM sistem</b>: {used / 1024**3:.1f}/{total / 1024**3:.1f} GB"
+            f" ({used / total * 100:.0f}%)"
+        )
+    else:
+        ram_line += "\n<b>RAM sistem</b>: n/a"
+
     return (
         "<b>📊 Status Server</b>\n\n"
         f"<b>Antrean aktif</b>: {STATS.active}/{config.MAX_CONCURRENT_JOBS}\n"
         f"<b>Menunggu</b>: {STATS.waiting}\n"
-        f"<b>RAM proses</b>: {rss / 1024 / 1024:.1f} MB ({process.memory_percent():.0f}%)\n"
-        f"<b>RAM sistem</b>: {vm.used / 1024**3:.1f}/{vm.total / 1024**3:.1f} GB "
-        f"({vm.percent:.0f}%)\n"
+        f"{ram_line}\n"
         f"<b>Uptime</b>: {uptime}\n"
         f"<b>Mesin render</b>: {render_engine()}\n"
         f"<b>Total konversi</b>: {STATS.conversions}\n"
@@ -580,7 +656,13 @@ async def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     if not config.BOT_TOKEN or ":" not in config.BOT_TOKEN:
-        raise SystemExit("BOT_TOKEN belum diisi. Edit config.py atau buat file .env.")
+        print(
+            "BOT_TOKEN belum diisi.\n"
+            '  cp .env.example .env  lalu isi: BOT_TOKEN="123456:ABC..."\n'
+            '  atau: BOT_TOKEN="123456:ABC..." ./start.sh',
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
     cleanup_temp(force=True)
     bot = Bot(token=config.BOT_TOKEN)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -124,6 +125,53 @@ class HelperTest(unittest.TestCase):
         bot.cleanup_temp()
         self.assertNotIn("uji", bot.ARTIFACTS)
         path.unlink(missing_ok=True)
+
+
+@unittest.skipUnless(HAVE_BOT, "aiogram tidak terpasang")
+class MemoryFallbackTest(unittest.TestCase):
+    """Status RAM harus tetap jalan tanpa psutil (kasus Termux/Android)."""
+
+    def test_read_rss_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            status = Path(tmp) / "status"
+            status.write_text(
+                "Name:\tpython\nVmPeak:\t  90000 kB\nVmRSS:\t  12345 kB\nThreads:\t4\n"
+            )
+            self.assertEqual(bot.read_rss_bytes(str(status)), 12345 * 1024)
+
+    def test_read_rss_bytes_missing_file(self):
+        self.assertIsNone(bot.read_rss_bytes("/proc/tidak-ada-file-ini"))
+
+    def test_read_meminfo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meminfo = Path(tmp) / "meminfo"
+            meminfo.write_text(
+                "MemTotal:        2000000 kB\n"
+                "MemFree:          200000 kB\n"
+                "MemAvailable:     500000 kB\n"
+            )
+            total, available = bot.read_meminfo(str(meminfo))
+            self.assertEqual(total, 2000000 * 1024)
+            self.assertEqual(available, 500000 * 1024)
+
+    def test_read_meminfo_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meminfo = Path(tmp) / "meminfo"
+            meminfo.write_text("bukan format")
+            self.assertIsNone(bot.read_meminfo(str(meminfo)))
+
+    def test_memory_stats_without_psutil(self):
+        original = bot.psutil
+        bot.psutil = None
+        try:
+            stats = bot.memory_stats()
+            self.assertIn("rss", stats)
+            self.assertIsNotNone(stats["rss"])
+            self.assertGreater(stats["rss"], 0)
+            text = bot.build_status_text()
+            self.assertIn("RAM proses", text)
+        finally:
+            bot.psutil = original
 
 
 if __name__ == "__main__":
