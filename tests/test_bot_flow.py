@@ -74,15 +74,51 @@ OSS_LINES = [
 ]
 
 
+NIB_LINES = [
+    "NOMOR INDUK BERUSAHA (NIB) 1234567890123",
+    "Berdasarkan Undang-Undang Nomor 11 Tahun 2020 tentang Cipta Kerja",
+    "Badan Koordinasi Penanaman Modal",
+    "Nama Perusahaan : PT BOT UJI",
+    "Alamat Kantor : Jl. Bot No. 1, Jakarta Pusat 10110",
+    "Nomor Telepon : 021-1112223",
+    "Email : bot@uji.co.id",
+    "Kode dan Nama KBLI : 46510",
+    "Status Penanaman Modal : PMDN",
+    "Diterbitkan di Jakarta pada tanggal 12 Januari 2024",
+    "NIB ini berlaku di seluruh wilayah Republik Indonesia",
+]
+
+# Tanpa penanda dokumen OSS: lolos format NIB tapi gagal cek keaslian.
+FAKE_LINES = [
+    "NOMOR INDUK BERUSAHA (NIB) : 1234567890123",
+    "Nama Pelaku Usaha : PT BOT UJI",
+    "Alamat Kantor : Jl. Bot No. 1, Jakarta Pusat 10110",
+    "No. Telepon : 021-1112223",
+    "Email : bot@uji.co.id",
+]
+
+# Penanda OSS kurang + kontak tidak wajar: skor 74 -> ditahan, boleh konversi paksa.
+REVIEW_LINES = [
+    "Sertifikat Standar",
+    "NOMOR INDUK BERUSAHA (NIB) 9912345678901",
+    "Pemerintah Republik Indonesia",
+    "Nama Perusahaan : CV UJI MANUAL",
+    "Alamat Kantor : Jl. Ragu No. 2, Kota Bandung",
+    "Nomor Telepon : 12",
+]
+
+CAPTION_DATA = (
+    "Nama Perusahaan | PT BOT UJI\n"
+    "Alamat Kantor | Jl. Bot No. 1, Jakarta Pusat 10110\n"
+    "Nomor Telepon | 021-1112223\n"
+    "Email | bot@uji.co.id\n"
+    "NOMOR INDUK BERUSAHA (NIB) 1234567890123"
+)
+
+
 def make_pdf_bytes(pages: int = 1, lines: list[str] | None = None) -> bytes:
     document = fitz.open()
-    lines = lines or [
-        "NOMOR INDUK BERUSAHA (NIB) : 1234567890123",
-        "Nama Pelaku Usaha : PT BOT UJI",
-        "Alamat Kantor : Jl. Bot No. 1, Jakarta Pusat 10110",
-        "No. Telepon : 021-1112223",
-        "Email : bot@uji.co.id",
-    ]
+    lines = lines or NIB_LINES
     for _ in range(pages):
         page = document.new_page(width=595, height=842)
         y = 72
@@ -304,6 +340,11 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         bot_module.VMODE.clear()
         bot_module.VJOBS.clear()
         bot_module.NAME_HISTORY.clear()
+        bot_module.BATCHES.clear()
+        for task in bot_module.BATCH_TASKS.values():
+            task.cancel()
+        bot_module.BATCH_TASKS.clear()
+        bot_module.STATS.rejected = 0
 
     async def asyncTearDown(self) -> None:
         await self.bot.session.close()
@@ -314,6 +355,10 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         self.bot_module.DUPLICATES.clear()
         self.bot_module.RATE.clear()
         self.bot_module.USER_PENDING.clear()
+        self.bot_module.BATCHES.clear()
+        for task in self.bot_module.BATCH_TASKS.values():
+            task.cancel()
+        self.bot_module.BATCH_TASKS.clear()
 
     async def feed(self, payload: dict) -> None:
         await self.dispatcher.feed_update(self.bot, Update.model_validate(payload))
@@ -338,7 +383,13 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
             },
         }
 
-    def user_message(self, message_id: int, text: str | None = None, document: dict | None = None) -> dict:
+    def user_message(
+        self,
+        message_id: int,
+        text: str | None = None,
+        document: dict | None = None,
+        media_group_id: str | None = None,
+    ) -> dict:
         payload = {
             "message_id": message_id,
             "date": int(time.time()),
@@ -354,6 +405,8 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
             payload["text"] = text
         if document is not None:
             payload["document"] = document
+        if media_group_id is not None:
+            payload["media_group_id"] = media_group_id
         return payload
 
     async def test_full_flow(self) -> None:
@@ -397,14 +450,8 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(self.message_update(self.user_message(3, document=document)))
         photo = self.fake.last("sendPhoto")
         self.assertIsNotNone(photo, "sendPhoto tidak terkirim")
-        self.assertEqual(
-            photo["caption"],
-            "Nama Perusahaan | PT BOT UJI\n"
-            "Alamat Kantor | Jl. Bot No. 1, Jakarta Pusat 10110\n"
-            "Nomor Telepon | 021-1112223\n"
-            "Email | bot@uji.co.id\n"
-            "NOMOR INDUK BERUSAHA (NIB) 1234567890123",
-        )
+        self.assertTrue(photo["caption"].startswith(CAPTION_DATA), photo["caption"])
+        self.assertIn("✅ Keaslian: resmi (skor 100/100)", photo["caption"])
         result_markup = json.loads(photo["reply_markup"])
         callbacks = [
             button["callback_data"]
@@ -472,10 +519,10 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
 
         photos = self.fake.calls("sendPhoto")
         self.assertEqual(len(photos), 1, "hanya halaman 1 yang boleh dikirim")
-        self.assertEqual(
-            photos[0]["caption"].splitlines()[-1],
-            "NOMOR INDUK BERUSAHA (NIB) 1234567890123",
-        )
+        caption = photos[0]["caption"]
+        self.assertIn("Nama Perusahaan | PT BOT UJI", caption)
+        self.assertIn("NOMOR INDUK BERUSAHA (NIB) 1234567890123", caption)
+        self.assertIn("✅ Keaslian: resmi (skor 100/100)", caption)
         note = self.fake.last("sendMessage")
         self.assertIn("Hanya halaman 1 dari 3", note["text"])
 
@@ -823,6 +870,94 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         plain = self.fake.last("sendMessage")
         self.assertIn("CEK KEASLIAN DOKUMEN NIB", plain["text"])
         self.assertIn("8120013201792", plain["text"])
+
+    async def test_fake_pdf_is_rejected_before_conversion(self) -> None:
+        self.fake.pdf_bytes = make_pdf_bytes(lines=FAKE_LINES)
+        await self.feed(self.message_update(self.user_message(20, document=self.pdf_document())))
+
+        self.assertEqual(self.fake.calls("sendPhoto"), [], "PDF gagal cek tidak boleh dirender")
+        report = next(
+            fields
+            for fields in self.fake.calls("sendMessage")
+            if "tidak dikonversi" in fields.get("text", "")
+        )
+        self.assertIn("Tidak seperti dokumen OSS", report["text"])
+        self.assertIn("nib.pdf", report["text"])
+        buttons = [
+            button
+            for row in json.loads(report["reply_markup"])["inline_keyboard"]
+            for button in row
+        ]
+        labels = [button["text"] for button in buttons]
+        self.assertIn("📋 Salin Laporan", labels)
+        self.assertIn("🌐 Cek Resmi di OSS", labels)
+        self.assertNotIn("📄 Tetap Konversi ke JPEG", labels)
+        self.assertTrue(any(button["callback_data"].startswith("verify:copy:") for button in buttons))
+        self.assertEqual(self.bot_module.STATS.rejected, 1)
+        self.assertEqual(len(self.bot_module.VJOBS), 1, "laporan tetap bisa disalin")
+
+    async def test_review_pdf_is_held_then_forced(self) -> None:
+        self.fake.pdf_bytes = make_pdf_bytes(lines=REVIEW_LINES)
+        await self.feed(self.message_update(self.user_message(21, document=self.pdf_document())))
+
+        self.assertEqual(self.fake.calls("sendPhoto"), [], "skor 74 harus ditahan dulu")
+        report = next(
+            fields
+            for fields in self.fake.calls("sendMessage")
+            if "ditahan" in fields.get("text", "")
+        )
+        self.assertIn("74/100", report["text"])
+        buttons = [
+            button
+            for row in json.loads(report["reply_markup"])["inline_keyboard"]
+            for button in row
+        ]
+        force = next(
+            button
+            for button in buttons
+            if button["text"] == "📄 Tetap Konversi ke JPEG"
+        )
+        self.assertTrue(force["callback_data"].startswith("verify:go:"))
+
+        await self.feed(self.callback_update(force["callback_data"], message_id=1000))
+        photos = self.fake.calls("sendPhoto")
+        self.assertEqual(len(photos), 1, "tombol paksa harus mengirim JPEG")
+        self.assertIn("CV UJI MANUAL", photos[0]["caption"])
+
+    async def test_scan_pdf_without_text_still_converts_with_warning(self) -> None:
+        self.fake.pdf_bytes = make_pdf_bytes(lines=[" "])
+        await self.feed(self.message_update(self.user_message(22, document=self.pdf_document())))
+
+        photos = self.fake.calls("sendPhoto")
+        self.assertEqual(len(photos), 1, "PDF scan tidak boleh diblokir")
+        self.assertIn("tidak bisa diverifikasi otomatis", photos[0]["caption"])
+        self.assertEqual(self.bot_module.STATS.rejected, 0)
+
+    async def test_batch_summary_reports_converted_and_rejected(self) -> None:
+        await self.feed(
+            self.message_update(
+                self.user_message(23, document=self.pdf_document(), media_group_id="album-1")
+            )
+        )
+        self.fake.pdf_bytes = make_pdf_bytes(lines=FAKE_LINES)
+        fake_document = dict(self.pdf_document(), file_unique_id="doc-unique-2")
+        await self.feed(
+            self.message_update(
+                self.user_message(24, document=fake_document, media_group_id="album-1")
+            )
+        )
+        await self.bot_module.flush_batches()
+
+        summary = next(
+            fields
+            for fields in self.fake.calls("sendMessage")
+            if "Ringkasan batch" in fields.get("text", "")
+        )
+        self.assertIn("2 PDF", summary["text"])
+        self.assertIn("✅ Dikonversi: <b>1</b>", summary["text"])
+        self.assertIn("🚫 Tidak dikonversi: <b>1</b>", summary["text"])
+        self.assertIn("nib.pdf — skor 83", summary["text"])
+        self.assertEqual(self.bot_module.BATCHES, {})
 
     async def test_verify_mode_expires(self) -> None:
         self.bot_module.VMODE[USER_ID] = 0.0

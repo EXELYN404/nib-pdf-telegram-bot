@@ -97,6 +97,18 @@ def verify_report_kb(token: str, oss_url: str) -> InlineKeyboardMarkup:
     )
 
 
+def gate_report_kb(token: str, oss_url: str, can_force: bool) -> InlineKeyboardMarkup:
+    """Tombol untuk PDF yang ditahan/ditolak cek keaslian otomatis."""
+    rows: list[tuple[tuple[str, str], ...]] = [
+        (("📋 Salin Laporan", f"{VERIFY_COPY_PREFIX}{token}"),),
+    ]
+    if can_force:
+        rows.append((("📄 Tetap Konversi ke JPEG", f"{VERIFY_GO_PREFIX}{token}"),))
+    rows.append((("🌐 Cek Resmi di OSS", oss_url),))
+    rows.append((("🏠 Menu Utama", HOME),))
+    return _keyboard(*rows)
+
+
 def photo_result_kb(token: str) -> InlineKeyboardMarkup:
     return _keyboard(
         (("📋 Salin Teks Data", f"{COPY_PREFIX}{token}"),),

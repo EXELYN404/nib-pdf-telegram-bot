@@ -50,9 +50,14 @@ from services.authenticity import (
     FAIL,
     INFO,
     OK,
+    VERDICT_OFFICIAL,
+    VERDICT_OFFICIAL_OTHER,
+    VERDICT_REVIEW,
+    VERDICT_UNKNOWN,
     WARN,
     Check,
     NibHistory,
+    Report,
     analyze,
     read_pdf_metadata,
 )
@@ -80,6 +85,8 @@ PENDING: dict[str, "PendingJob"] = {}
 VMODE: dict[int, float] = {}
 VJOBS: dict[str, "VerifyJob"] = {}
 NAME_HISTORY = NibHistory()
+BATCHES: dict[str, "BatchState"] = {}
+BATCH_TASKS: dict[str, asyncio.Task] = {}
 START_TIME = time.monotonic()
 
 
@@ -91,10 +98,62 @@ class Stats:
     failures: int = 0
     duplicates: int = 0
     verifications: int = 0
+    rejected: int = 0
     users: set[int] = field(default_factory=set)
 
 
 STATS = Stats()
+
+
+@dataclass
+class Gate:
+    """Hasil cek keaslian otomatis untuk satu PDF sebelum konversi."""
+
+    report: Report
+    text: str
+    data: NIBData
+
+    @property
+    def verdict(self) -> str:
+        return self.report.verdict
+
+    @property
+    def verified(self) -> bool:
+        return self.verdict in (VERDICT_OFFICIAL, VERDICT_OFFICIAL_OTHER)
+
+    @property
+    def accepted(self) -> bool:
+        return self.verified or self.verdict == VERDICT_UNKNOWN
+
+    @property
+    def forced(self) -> bool:
+        """Hanya dokumen "perlu dicek manual" yang boleh dikonversi paksa."""
+        return self.verdict == VERDICT_REVIEW
+
+    def note(self) -> str:
+        if self.verdict in (VERDICT_OFFICIAL, VERDICT_OFFICIAL_OTHER):
+            label = "resmi" if self.verdict == VERDICT_OFFICIAL else "resmi, dokumen OSS lain"
+            return f"✅ Keaslian: {label} (skor {self.report.score}/100)"
+        return (
+            "⚠️ Keaslian: tidak bisa diverifikasi otomatis "
+            "(PDF tanpa lapisan teks)"
+        )
+
+
+@dataclass
+class BatchState:
+    """Rekap satu kiriman album (media group) agar user dapat satu ringkasan."""
+
+    chat_id: int
+    user_id: int
+    created: float
+    converted: int = 0
+    warned: int = 0
+    held: int = 0
+    rejected: int = 0
+    notes: list[str] = field(default_factory=list)
+    bot: Bot | None = None
+    pending: int = 0
 
 
 @dataclass
@@ -119,6 +178,7 @@ class PendingJob:
     file_name: str
     digest: str
     created: float
+    batch_key: str | None = None
 
 
 @dataclass
@@ -144,15 +204,20 @@ HOME_TEXT = (
     "<b>🏠 Menu Utama</b>\n\n"
     "Bot publik pengonversi <b>PDF NIB (OSS)</b> menjadi gambar "
     "<b>JPEG 300 DPI</b> lengkap dengan data terstruktur di bawah gambar.\n\n"
-    "Semua proses berjalan lokal tanpa AI. Pilih menu di bawah, atau "
-    "langsung kirim file PDF NIB Anda sekarang 👇"
+    "Setiap PDF dicek keasliannya <b>otomatis</b> dulu; hanya yang lolos yang "
+    "dikonversi. Semua proses berjalan lokal tanpa AI. Pilih menu di bawah, "
+    "atau langsung kirim file PDF NIB Anda sekarang 👇"
 )
 
 CONVERT_TEXT = (
     "<b>📄 Mulai Convert PDF NIB</b>\n\n"
     "1. Ketuk ikon lampiran 📎 lalu pilih <b>Dokumen</b>.\n"
     "2. Pilih satu atau beberapa file <b>.pdf</b> sekaligus (batch).\n"
-    "3. Bot mengirim foto JPEG 300 DPI + caption data NIB.\n\n"
+    "3. Bot <b>mengecek keaslian</b> dulu, lalu mengirim foto JPEG 300 DPI + "
+    "caption data NIB untuk PDF yang lolos.\n\n"
+    "PDF yang tidak lolos cek tidak dirender: bot membalas laporan alasannya. "
+    "PDF scan tanpa lapisan teks tetap dikonversi dengan catatan "
+    "<i>tidak bisa diverifikasi otomatis</i>.\n\n"
     "Foto NIB juga bisa: kirim sebagai foto atau Dokumen gambar. Bot membaca "
     "teksnya dengan OCR lokal (Tesseract) lalu menyusun caption yang sama "
     "persis seperti dari PDF. Bila OCR belum terpasang, bot meminta PDF.\n\n"
@@ -164,14 +229,17 @@ GUIDE_TEXT = (
     "<b>📖 Cara Penggunaan</b>\n\n"
     "1. Kirim file PDF NIB dari OSS ke chat ini (bisa banyak sekaligus), "
     "atau kirim foto NIB — caption-nya sama.\n"
-    "2. Tunggu status <i>Memproses dokumen NIB…</i>.\n"
-    "3. Hasil berupa <b>foto JPEG 300 DPI</b> dengan caption:\n"
+    "2. Bot otomatis mengecek keaslian tiap PDF sebelum render. "
+    "PDF yang lolos dikonversi; yang tidak lolos hanya dapat laporan dan "
+    "tidak dikonversi.\n"
+    "3. Tunggu status <i>Memproses dokumen NIB…</i>.\n"
+    "4. Hasil berupa <b>foto JPEG 300 DPI</b> dengan caption:\n"
     "<blockquote>Nama Perusahaan | PT CONTOH JAYA\n"
     "Alamat Kantor | Jl. Contoh No. 1, Jakarta Selatan, Kode Pos 12345\n"
     "Nomor Telepon | 021-1234567\n"
     "Email | admin@contoh.co.id\n"
     "NOMOR INDUK BERUSAHA (NIB) 1234567890123</blockquote>\n"
-    "4. Gunakan tombol di bawah foto:\n"
+    "5. Gunakan tombol di bawah foto:\n"
     "• <b>📋 Salin Teks Data</b> — data bersih siap copy.\n"
     "• <b>🖼️ Unduh JPEG Asli (HD)</b> — file 300 DPI tanpa kompresi.\n"
     "• <b>🏠 Menu Utama</b> — kembali ke dashboard.\n"
@@ -181,7 +249,9 @@ GUIDE_TEXT = (
     "Hanya halaman 1 yang dikonversi; data tetap dibaca dari tiga halaman "
     "pertama.\n\n"
     "Kalau PDF yang sama dikirim lagi dalam satu jam, bot minta konfirmasi "
-    "<b>Lanjut</b> atau <b>Batal</b> agar tidak terkonversi dua kali."
+    "<b>Lanjut</b> atau <b>Batal</b> agar tidak terkonversi dua kali.\n\n"
+    "Bila beberapa PDF dikirim sebagai album, bot menutup dengan satu pesan "
+    "<b>Ringkasan batch</b> berisi jumlah dikonversi, ditahan, dan ditolak."
 )
 
 PROCESSING_TEXT = "⏳ Memproses dokumen NIB..."
@@ -233,6 +303,9 @@ VERIFY_TEXT = (
     "<b>🖼️ Foto</b> — bila OCR lokal (Tesseract) terpasang, teks foto dibaca "
     "dan diperiksa sama seperti PDF. Bila tidak, bot hanya memeriksa metadata "
     "EXIF, aplikasi penyunting, rasio A4, resolusi, dan indikator kompresi.\n\n"
+    "Pemeriksaan ini juga berjalan <b>otomatis</b> setiap Anda mengirim PDF: "
+    "PDF yang skornya rendah tidak dikonversi. Menu ini khusus untuk "
+    "memeriksa <b>tanpa</b> mengonversi, termasuk foto.\n\n"
     "Hasilnya <b>bukan bukti registrasi</b> di OSS. Verifikasi resmi tetap "
     "di oss.go.id (tombol tersedia di laporan).\n\n"
     "Tekan tombol di bawah, lalu kirim PDF atau foto NIB."
@@ -423,6 +496,7 @@ def build_status_text() -> str:
         f"<b>Gagal</b>: {STATS.failures}\n"
         f"<b>Duplikat dicegah</b>: {STATS.duplicates}\n"
         f"<b>Verifikasi NIB</b>: {STATS.verifications}\n"
+        f"<b>Ditolak cek keaslian</b>: {STATS.rejected}\n"
         f"<b>Pengguna dilayani</b>: {len(STATS.users)}\n"
         f"<b>File sementara</b>: {files} ({human_size(size)})\n\n"
         f"<b>Status</b>: {ready}"
@@ -477,6 +551,12 @@ def cleanup_temp(force: bool = False) -> tuple[int, int]:
         if now - vjob.created > config.VERIFY_JOB_TTL or not vjob.pdf_path.exists():
             VJOBS.pop(token, None)
             shutil.rmtree(vjob.job_dir, ignore_errors=True)
+    for key, batch in list(BATCHES.items()):
+        if now - batch.created > config.BATCH_TTL_SECONDS:
+            BATCHES.pop(key, None)
+            task = BATCH_TASKS.pop(key, None)
+            if task is not None and not task.done():
+                task.cancel()
     return removed, freed
 
 
@@ -545,6 +625,7 @@ async def send_results(
     chat_id: int,
     user_id: int,
     result,
+    note: str = "",
 ) -> None:
     data: NIBData = result.data
     caption = build_caption(
@@ -552,6 +633,10 @@ async def send_results(
         soft_limit=config.CAPTION_SOFT_LIMIT,
         hard_limit=config.CAPTION_HARD_LIMIT,
     )
+    if note:
+        combined = f"{caption}\n\n{note}"
+        if len(combined) <= config.CAPTION_HARD_LIMIT:
+            caption = combined
     token = uuid.uuid4().hex[:12]
     ARTIFACTS[token] = Artifact(
         path=result.pages[0],
@@ -567,6 +652,118 @@ async def send_results(
             chat_id,
             f"ℹ️ Hanya halaman 1 dari {result.page_count} yang dikonversi.",
         )
+
+
+# ---------------------------------------------------------------------------
+# Ringkasan batch (album Telegram = beberapa pesan berurutan)
+# ---------------------------------------------------------------------------
+def batch_state(bot: Bot, key: str, chat_id: int, user_id: int) -> BatchState:
+    state = BATCHES.get(key)
+    if state is None:
+        state = BatchState(chat_id=chat_id, user_id=user_id, created=time.time(), bot=bot)
+        BATCHES[key] = state
+    return state
+
+
+def register_batch_file(bot: Bot, key: str | None, chat_id: int, user_id: int) -> None:
+    """Tandai satu file album sedang diproses agar ringkasan tidak terburu-buru."""
+    if not key:
+        return
+    batch_state(bot, key, chat_id, user_id).pending += 1
+
+
+def release_batch_file(key: str | None) -> None:
+    """File selesai tanpa hasil yang perlu dihitung (gagal/duplikat)."""
+    if not key:
+        return
+    state = BATCHES.get(key)
+    if state is None:
+        return
+    state.pending = max(0, state.pending - 1)
+    schedule_batch_summary(key)
+
+
+def record_batch(
+    bot: Bot,
+    key: str | None,
+    chat_id: int,
+    user_id: int,
+    outcome: str,
+    detail: str = "",
+) -> None:
+    """Catat satu hasil file ke rekap album, lalu jadwalkan ringkasannya."""
+    if not key:
+        return
+    state = batch_state(bot, key, chat_id, user_id)
+    state.pending = max(0, state.pending - 1)
+    setattr(state, outcome, getattr(state, outcome) + 1)
+    if detail:
+        state.notes.append(detail)
+    schedule_batch_summary(key)
+
+
+def schedule_batch_summary(key: str) -> None:
+    state = BATCHES.get(key)
+    if state is None or state.pending > 0:
+        return
+    task = BATCH_TASKS.pop(key, None)
+    if task is not None and not task.done():
+        task.cancel()
+    BATCH_TASKS[key] = asyncio.create_task(send_batch_summary_later(key))
+
+
+async def send_batch_summary_later(key: str) -> None:
+    try:
+        await asyncio.sleep(config.BATCH_SUMMARY_DELAY)
+    except asyncio.CancelledError:
+        return
+    state = BATCHES.get(key)
+    if state is not None and state.pending > 0:
+        schedule_batch_summary(key)
+        return
+    BATCH_TASKS.pop(key, None)
+    await send_batch_summary(key)
+
+
+def build_batch_summary(state: BatchState) -> str:
+    total = state.converted + state.warned + state.held + state.rejected
+    lines = [f"<b>📦 Ringkasan batch — {total} PDF</b>", ""]
+    lines.append(f"✅ Dikonversi: <b>{state.converted}</b>")
+    if state.warned:
+        lines.append(f"⚠️ Dikonversi tanpa verifikasi otomatis (PDF scan): <b>{state.warned}</b>")
+    if state.held:
+        lines.append(f"⏸️ Ditahan, perlu dicek manual: <b>{state.held}</b>")
+    if state.rejected:
+        lines.append(f"🚫 Tidak dikonversi: <b>{state.rejected}</b>")
+    if state.notes:
+        lines.append("")
+        lines.extend(f"• {html.escape(note)}" for note in state.notes[:15])
+    lines.append("")
+    lines.append("Cek resmi: oss.go.id")
+    return "\n".join(lines)[:4000]
+
+
+async def send_batch_summary(key: str) -> None:
+    state = BATCHES.pop(key, None)
+    if state is None or state.bot is None:
+        return
+    await state.bot.send_message(
+        state.chat_id,
+        build_batch_summary(state),
+        reply_markup=kb.home_only_kb(),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def flush_batches() -> None:
+    """Kirim semua ringkasan yang tertunda (dipakai saat uji dan shutdown)."""
+    for key, task in list(BATCH_TASKS.items()):
+        if not task.done():
+            task.cancel()
+        BATCH_TASKS.pop(key, None)
+    for key in list(BATCHES):
+        with contextlib.suppress(Exception):
+            await send_batch_summary(key)
 
 
 # ---------------------------------------------------------------------------
@@ -663,6 +860,8 @@ async def process_document(
     job_dir: Path,
     pdf_path: Path,
     file_name: str,
+    gate: Gate | None = None,
+    batch_key: str | None = None,
 ) -> None:
     await bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO)
     result = await asyncio.to_thread(
@@ -674,15 +873,27 @@ async def process_document(
         max_pages=config.PAGES_TO_RENDER,
         text_pages=config.TEXT_PAGES,
         source_name=file_name,
+        text=gate.text if gate is not None else None,
+        data=gate.data if gate is not None else None,
     )
-    await send_results(bot, chat_id, user_id, result)
+    await send_results(bot, chat_id, user_id, result, note=gate.note() if gate else "")
     STATS.conversions += 1
     STATS.users.add(user_id)
+    if gate is not None:
+        NAME_HISTORY.remember(user_id, result.data.nib, result.data.nama_perusahaan)
+    record_batch(
+        bot,
+        batch_key,
+        chat_id,
+        user_id,
+        "converted" if gate is None or gate.verified else "warned",
+    )
     log.info(
-        "konversi selesai: %s (%s halaman, %s)",
+        "konversi selesai: %s (%s halaman, %s, keaslian %s)",
         file_name,
         result.page_count,
         result.engine,
+        gate.verdict if gate else "tidak dicek",
     )
     with contextlib.suppress(Exception):
         await status_message.delete()
@@ -697,6 +908,8 @@ async def run_conversion(
     pdf_path: Path,
     file_name: str,
     digest: str,
+    gate: Gate | None = None,
+    batch_key: str | None = None,
 ) -> None:
     """Antrekan konversi, kirim hasil, lalu ingat hash PDF sebagai sudah dikonversi."""
     USER_PENDING[user_id] += 1
@@ -713,11 +926,20 @@ async def run_conversion(
 
     try:
         await process_document(
-            bot, chat_id, user_id, status_message, job_dir, pdf_path, file_name
+            bot,
+            chat_id,
+            user_id,
+            status_message,
+            job_dir,
+            pdf_path,
+            file_name,
+            gate=gate,
+            batch_key=batch_key,
         )
         DUPLICATES.remember(user_id, digest, file_name)
     except ConversionError as exc:
         STATS.failures += 1
+        release_batch_file(batch_key)
         log.warning("konversi gagal (%s): %s", file_name, exc)
         with contextlib.suppress(Exception):
             await status_message.delete()
@@ -729,6 +951,7 @@ async def run_conversion(
         )
     except Exception:
         STATS.failures += 1
+        release_batch_file(batch_key)
         log.exception("error tak terduga saat memproses %s", file_name)
         with contextlib.suppress(Exception):
             await status_message.delete()
@@ -762,6 +985,7 @@ async def ask_duplicate(
     file_name: str,
     digest: str,
     previous: SeenDocument,
+    batch_key: str | None = None,
 ) -> None:
     """Tahan konversi dan minta pengguna memilih Lanjut atau Batal."""
     existing = pending_for(user_id, digest)
@@ -783,6 +1007,7 @@ async def ask_duplicate(
             file_name=file_name,
             digest=digest,
             created=time.time(),
+            batch_key=batch_key,
         )
     STATS.duplicates += 1
     if status_message is not None:
@@ -793,6 +1018,54 @@ async def ask_duplicate(
         DUPLICATE_TEXT.format(file_name=file_name, ago=format_ago(previous.age_seconds())),
         reply_markup=kb.duplicate_kb(token),
         parse_mode=ParseMode.HTML,
+    )
+
+
+async def hold_for_gate(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    status_message: Message,
+    job_dir: Path,
+    pdf_path: Path,
+    file_name: str,
+    digest: str,
+    gate: Gate,
+    batch_key: str | None = None,
+) -> None:
+    """PDF tidak lolos cek keaslian: kirim laporan, jangan render JPEG."""
+    token = uuid.uuid4().hex[:12]
+    VJOBS[token] = VerifyJob(
+        token=token,
+        user_id=user_id,
+        chat_id=chat_id,
+        job_dir=job_dir,
+        pdf_path=pdf_path,
+        file_name=file_name,
+        digest=digest,
+        report_text=gate.report.as_text(),
+        created=time.time(),
+    )
+    STATS.rejected += 1
+    STATS.users.add(user_id)
+    record_batch(
+        bot,
+        batch_key,
+        chat_id,
+        user_id,
+        "held" if gate.forced else "rejected",
+        detail=f"{file_name} — skor {gate.report.score}, {gate.report.title}",
+    )
+    with contextlib.suppress(Exception):
+        await status_message.delete()
+    await bot.send_message(
+        chat_id,
+        build_gate_html(file_name, gate.report),
+        reply_markup=kb.gate_report_kb(token, config.OSS_CHECK_URL, gate.forced),
+        parse_mode=ParseMode.HTML,
+    )
+    log.info(
+        "cek keaslian menahan %s (skor %s, %s)", file_name, gate.report.score, gate.verdict
     )
 
 
@@ -832,6 +1105,48 @@ def image_size(path: Path) -> tuple[int, int, str]:
             return image.width, image.height, (image.format or "")
     except Exception:
         return 0, 0, ""
+
+
+def build_gate_html(file_name: str, report: Report) -> str:
+    """Laporan PDF yang ditahan/ditolak sebelum konversi."""
+    if report.verdict == VERDICT_REVIEW:
+        head = "⚠️ <b>PDF ditahan — perlu dicek manual</b>"
+        footer = (
+            "Kalau Anda yakin dokumen ini asli, tekan "
+            "<b>📄 Tetap Konversi ke JPEG</b>."
+        )
+    else:
+        head = "🚫 <b>PDF tidak dikonversi</b>"
+        footer = (
+            "Dokumen ini tidak lolos cek keaslian, jadi tidak dirender ke JPEG. "
+            "Kirim PDF asli unduhan OSS bila ada."
+        )
+    lines = [
+        head,
+        f"File: <i>{html.escape(file_name)}</i>",
+        f"Status: <b>{html.escape(report.title)}</b>",
+        f"Skor: <b>{report.score}/100</b>",
+        "",
+    ]
+    lines.extend(
+        f"{REPORT_ICONS.get(check.level, '•')} {html.escape(check.text)}"
+        for check in report.checks
+    )
+    lines.extend(["", footer, "Verifikasi resmi: oss.go.id"])
+    return "\n".join(lines)[:4000]
+
+
+def evaluate_pdf(pdf_path: Path, user_id: int) -> Gate:
+    """Cek keaslian satu PDF; hasilnya menentukan boleh/tidaknya konversi."""
+    text = extract_pdf_text(pdf_path, config.TEXT_PAGES)
+    data = parse_nib_text(text)
+    try:
+        producer, creator = read_pdf_metadata(pdf_path)
+    except Exception:
+        producer, creator = "", ""
+    conflict = NAME_HISTORY.conflict(user_id, data.nib, data.nama_perusahaan)
+    report = analyze(text, data, producer, creator, conflict)
+    return Gate(report=report, text=text, data=data)
 
 
 def build_photo_html(report, size: tuple[int, int, str] = (0, 0, "")) -> str:
@@ -1174,6 +1489,31 @@ async def on_document(message: Message, bot: Bot) -> None:
         )
         return
 
+    batch_key = message.media_group_id
+    register_batch_file(bot, batch_key, message.chat.id, user_id)
+    gate: Gate | None = None
+    if config.AUTO_VERIFY_BEFORE_CONVERT:
+        try:
+            gate = await asyncio.to_thread(evaluate_pdf, pdf_path, user_id)
+        except Exception:
+            # Cek keaslian tidak boleh memblokir konversi dokumen yang sah.
+            log.exception("cek keaslian gagal: %s", file_name)
+
+    if gate is not None and not gate.accepted:
+        await hold_for_gate(
+            bot,
+            message.chat.id,
+            user_id,
+            status_message,
+            job_dir,
+            pdf_path,
+            file_name,
+            digest,
+            gate,
+            batch_key,
+        )
+        return
+
     previous = DUPLICATES.check(user_id, digest)
     if previous is not None:
         await ask_duplicate(
@@ -1186,11 +1526,22 @@ async def on_document(message: Message, bot: Bot) -> None:
             file_name,
             digest,
             previous,
+            batch_key,
         )
+        release_batch_file(batch_key)
         return
 
     await run_conversion(
-        bot, message.chat.id, user_id, status_message, job_dir, pdf_path, file_name, digest
+        bot,
+        message.chat.id,
+        user_id,
+        status_message,
+        job_dir,
+        pdf_path,
+        file_name,
+        digest,
+        gate,
+        batch_key,
     )
 
 
@@ -1225,6 +1576,7 @@ async def on_duplicate_continue(callback: CallbackQuery) -> None:
         job.pdf_path,
         job.file_name,
         job.digest,
+        batch_key=job.batch_key,
     )
 
 
@@ -1441,6 +1793,8 @@ async def main() -> None:
         cleaner.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await cleaner
+        with contextlib.suppress(Exception):
+            await flush_batches()
         await bot.session.close()
 
 

@@ -247,14 +247,22 @@ def convert_pdf(
     max_pages: int = 1,
     text_pages: int = 3,
     source_name: str = "dokumen.pdf",
+    text: str | None = None,
+    data: NIBData | None = None,
 ) -> ConvertedDocument:
-    """Render + ekstrak teks + parse satu PDF NIB."""
+    """Render + ekstrak teks + parse satu PDF NIB.
+
+    `text` dan `data` boleh diisi bila pemanggil sudah mengekstraknya (mis. saat
+    cek keaslian), sehingga PDF tidak dibaca dua kali.
+    """
     pages, engine = render_pdf_to_jpegs(pdf_path, work_dir, dpi, quality, max_pages)
     if not pages:
         raise ConversionError("Tidak ada halaman yang bisa dirender dari PDF ini.")
 
-    text = extract_pdf_text(pdf_path, text_pages)
-    data = parse_nib_text(text)
+    if text is None:
+        text = extract_pdf_text(pdf_path, text_pages)
+    if data is None:
+        data = parse_nib_text(text)
     page_count = count_pdf_pages(pdf_path) or len(pages)
 
     gc.collect()

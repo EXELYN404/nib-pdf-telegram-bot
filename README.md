@@ -25,19 +25,34 @@ NOMOR INDUK BERUSAHA (NIB) 1234567890123
 - **Caption lima field**: Nama Perusahaan, Alamat Kantor, Nomor Telepon, Email,
   dan NIB 13 digit. Field yang tidak ditemukan ditulis `-`.
 - **Anti-spam publik**: `asyncio.Semaphore(2)` untuk antrean global, batas job
-  per user, dan rate-limit 8 file/menit per user. Request yang menunggu
+  per user, dan rate-limit 20 file/menit per user (cukup untuk album). Request yang menunggu
   **ditahan**, bukan digagalkan.
 - **Deteksi PDF duplikat**: isi PDF di-hash SHA-256 per pengguna. Kalau PDF yang
   sama dikirim lagi dalam satu jam, bot tidak langsung mengonversi, tapi
   menampilkan peringatan + tombol **Lanjut Konversi** / **Batal**. Ingatan ini
   disimpan di RAM (hilang saat bot restart) dan berlaku per pengguna.
-- **Cek keaslian NIB (mode terpisah)**: tombol **🔎 Cek Keaslian NIB** memeriksa
-  format NIB 13 digit, konsistensi NIB di seluruh dokumen, penanda dokumen OSS,
+- **Cek keaslian otomatis, all-in-one**: setiap PDF yang masuk diperiksa dulu
+  (format NIB 13 digit, konsistensi NIB di seluruh dokumen, penanda dokumen OSS,
   kelengkapan field, provinsi + kode pos, kewajaran telepon/email, placeholder,
-  dan riwayat NIB dengan nama berbeda. Bot juga mengenali jenis dokumen (halaman
-  NIB, Sertifikat Standar, Izin, PB-UMKU, SIUP) lalu hanya menuntut penanda yang
-  relevan. Skor 0–100 + verdict. Semua deterministik: tanpa AI, tanpa model,
-  tanpa API.
+  dan riwayat NIB dengan nama berbeda), baru dirender. Bot mengenali jenis
+  dokumen (halaman NIB, Sertifikat Standar, Izin, PB-UMKU, SIUP) lalu hanya
+  menuntut penanda yang relevan. Skor 0–100 + verdict. Semua deterministik:
+  tanpa AI, tanpa model, tanpa API. Aturan lolos:
+  - ✅ **Terlihat resmi** (NIB ≥ 80, dokumen OSS lain ≥ 75) → dikonversi, caption
+    diberi baris `✅ Keaslian: resmi (skor …/100)`.
+  - ⚠️ **Perlu dicek manual** (50–79) → ditahan, tidak dirender, tetapi ada
+    tombol **📄 Tetap Konversi ke JPEG** bila pengguna yakin.
+  - ❌ **Tidak seperti dokumen OSS** (ada temuan gagal) → tidak dikonversi.
+  - ❔ **PDF scan tanpa lapisan teks** → tetap dikonversi dengan catatan
+    `⚠️ Keaslian: tidak bisa diverifikasi otomatis`.
+- **Ringkasan batch**: bila beberapa PDF dikirim sebagai album (`media_group_id`),
+  bot menutup dengan satu pesan berisi jumlah dikonversi, ditahan, dan ditolak
+  beserta nama file + skornya. Ringkasan menunggu sampai semua file di album itu
+  selesai diproses.
+- **Mode cek manual tetap ada**: tombol **🔎 Cek Keaslian NIB** memeriksa PDF
+  (termasuk foto) **tanpa** mengonversi. Laporan PDF punya tombol
+  **📄 Konversi PDF Ini ke JPEG**; laporan foto punya **📄 Kirim PDF Asli (Cek
+  Data)**.
 - **Foto juga diterima, caption-nya sama**: kirim foto NIB (atau gambar sebagai
   Dokumen). Bot membaca teksnya dengan **OCR lokal Tesseract** (tanpa jaringan,
   tanpa layanan AI) lalu menyusun caption dengan fungsi yang sama seperti jalur
@@ -67,7 +82,7 @@ nib-pdf-telegram-bot/
 │   ├── authenticity.py     # aturan cek keaslian dokumen NIB (tanpa AI)
 │   ├── duplicates.py       # hash SHA-256 + pelacak PDF duplikat
 │   └── pdf_converter.py    # PDF -> JPEG 300 DPI + ekstraksi teks
-├── tests/                  # 104 uji: parser, pipeline PDF, alur bot (fake API)
+├── tests/                  # 108 uji: parser, pipeline PDF, alur bot (fake API)
 ├── start.sh                # wake-lock, bersihkan temp, auto-restart
 ├── requirements.txt
 ├── .env.example
@@ -153,9 +168,10 @@ python bot.py
 
 1. Buka bot, tekan **Start** sekali saja.
 2. Langsung kirim satu atau banyak file PDF NIB (batch) — tanpa perlu klik menu.
-3. Bot menampilkan `⏳ Memproses dokumen NIB...`, lalu menghapusnya setelah hasil
-   terkirim.
-4. Hasil: **foto JPEG 300 DPI** + caption lima field + tiga tombol:
+3. Bot menampilkan `⏳ Memproses dokumen NIB...`, **mengecek keaslian** tiap PDF,
+   lalu menghapus status itu setelah hasil terkirim.
+4. PDF yang lolos cek menghasilkan **foto JPEG 300 DPI** + caption lima field +
+   tiga tombol:
    - **📋 Salin Teks Data** — pesan teks bersih siap disalin sekali ketuk.
    - **🖼️ Unduh JPEG Asli (HD)** — file JPEG 300 DPI dikirim sebagai *document*
      (tanpa kompresi Telegram).
@@ -166,10 +182,15 @@ python bot.py
 6. **PDF duplikat** (isi sama, dikirim lagi dalam 1 jam) tidak langsung
    dikonversi. Bot mengirim peringatan + tombol **✅ Lanjut Konversi** dan
    **❌ Batal**; tombol berlaku 10 menit.
-7. **Cek keaslian NIB**: tekan **🔎 Cek Keaslian NIB** → **📄 Kirim PDF untuk
-   Dicek** → kirim satu PDF **atau foto** NIB. Bot membalas laporan skor +
-   checklist, tanpa merender JPEG. Tombol di laporan PDF: **📋 Salin Laporan**,
-   **📄 Konversi PDF Ini ke JPEG**, **🌐 Cek Resmi di OSS**, **🏠 Menu Utama**.
+7. **PDF yang tidak lolos cek** tidak dirender. Bot membalas laporan skor +
+   checklist beserta alasannya. Tombol di laporan penolakan: **📋 Salin
+   Laporan**, **🌐 Cek Resmi di OSS**, **🏠 Menu Utama**. Untuk PDF dengan skor
+   50–79 (ditahan) ada tambahan **📄 Tetap Konversi ke JPEG**.
+8. **Cek keaslian NIB tanpa konversi**: tekan **🔎 Cek Keaslian NIB** →
+   **📄 Kirim PDF untuk Dicek** → kirim satu PDF **atau foto** NIB. Bot membalas
+   laporan skor + checklist, tanpa merender JPEG. Tombol di laporan PDF:
+   **📋 Salin Laporan**, **📄 Konversi PDF Ini ke JPEG**, **🌐 Cek Resmi di
+   OSS**, **🏠 Menu Utama**.
    Tombol di laporan foto: **📋 Salin Laporan**, **📄 Kirim PDF Asli (Cek Data)**,
    **🌐 Cek Resmi di OSS**, **🏠 Menu Utama**. Balasan foto berupa gambar yang
    sama dengan caption berisi laporan; kalau caption kepanjangan, baris info
@@ -189,6 +210,9 @@ File di atas 20 MB (batas unduh Bot API) juga ditolak dengan pesan jelas.
 | Status Server | `🔄 Refresh`, `🔙 Kembali` |
 | Hasil konversi | `📋 Salin Teks Data`, `🖼️ Unduh JPEG Asli (HD)`, `🏠 Menu Utama` |
 | Peringatan duplikat | `✅ Lanjut Konversi`, `❌ Batal` |
+| PDF ditolak cek keaslian | `📋 Salin Laporan`, `🌐 Cek Resmi di OSS`, `🏠 Menu Utama` |
+| PDF ditahan (skor 50–79) | `📋 Salin Laporan`, `📄 Tetap Konversi ke JPEG`, `🌐 Cek Resmi di OSS`, `🏠 Menu Utama` |
+| Ringkasan batch | `🏠 Menu Utama` |
 | Cek keaslian | `📄 Kirim PDF untuk Dicek`, `🔙 Kembali` |
 | Laporan keaslian PDF | `📋 Salin Laporan`, `📄 Konversi PDF Ini ke JPEG`, `🌐 Cek Resmi di OSS`, `🏠 Menu Utama` |
 | Laporan keaslian foto | `📋 Salin Laporan`, `📄 Kirim PDF Asli (Cek Data)`, `🌐 Cek Resmi di OSS`, `🏠 Menu Utama` |
@@ -342,7 +366,7 @@ Semua di `config.py`:
 | `BOT_TOKEN` | token di file | Token BotFather |
 | `MAX_CONCURRENT_JOBS` | `2` | Ukuran `asyncio.Semaphore` global |
 | `PER_USER_JOBS` | `5` | Maksimal job menunggu per user |
-| `PER_USER_FILES_PER_WINDOW` | `8` | Maksimal file per user per jendela |
+| `PER_USER_FILES_PER_WINDOW` | `20` | Maksimal file per user per jendela |
 | `RATE_WINDOW_SECONDS` | `60` | Panjang jendela rate-limit |
 | `RENDER_DPI` | `300` | DPI render JPEG |
 | `JPEG_QUALITY` | `100` | Kualitas JPEG |
@@ -350,6 +374,9 @@ Semua di `config.py`:
 | `TEXT_PAGES` | `3` | Halaman yang dibaca untuk mengekstrak data NIB |
 | `DUPLICATE_WINDOW_SECONDS` | `3600` | Lama PDF yang sama dianggap duplikat |
 | `DUPLICATE_CONFIRM_TTL` | `600` | Masa berlaku tombol Lanjut/Batal |
+| `AUTO_VERIFY_BEFORE_CONVERT` | `True` | Cek keaslian otomatis sebelum render |
+| `BATCH_SUMMARY_DELAY` | `2.0` | Jeda diam sebelum ringkasan album dikirim |
+| `BATCH_TTL_SECONDS` | `900` | Umur rekap album yang tak sempat terkirim |
 | `VERIFY_MODE_TTL` | `600` | Lama mode "kirim PDF untuk dicek" aktif |
 | `VERIFY_JOB_TTL` | `900` | Masa simpan PDF hasil verifikasi |
 | `OSS_CHECK_URL` | `https://oss.go.id/id/pencarian-nib` | Tautan cek resmi di OSS |
@@ -384,7 +411,7 @@ menunggu, RAM proses dan RAM sistem (psutil bila tersedia, kalau tidak dari
 python -m unittest discover -s tests -t .
 ```
 
-104 uji tanpa jaringan:
+108 uji tanpa jaringan:
 
 - `tests/test_nib_parser.py` — layout sejajar, bertumpuk, kolom gabungan,
   variasi label, NIB berspasi, field kosong, format caption, pemotongan aman.

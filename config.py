@@ -30,7 +30,7 @@ TEMP_DIR.mkdir(parents=True, exist_ok=True)
 MAX_CONCURRENT_JOBS = 2          # asyncio.Semaphore(2) -> RAM HP tetap aman
 PER_USER_JOBS = 5                # job per user dalam satu jendela waktu
 RATE_WINDOW_SECONDS = 60         # panjang jendela rate-limit
-PER_USER_FILES_PER_WINDOW = 8    # maksimal file PDF per user per jendela
+PER_USER_FILES_PER_WINDOW = 20   # file PDF per user per jendela (cukup untuk batch)
 
 # ---------------------------------------------------------------------------
 # Deteksi PDF duplikat
@@ -39,11 +39,14 @@ DUPLICATE_WINDOW_SECONDS = 60 * 60   # PDF sama dianggap duplikat selama 1 jam
 DUPLICATE_CONFIRM_TTL = 10 * 60      # tombol Lanjut/Batal berlaku 10 menit
 
 # ---------------------------------------------------------------------------
-# Cek keaslian NIB (mode verifikasi)
+# Cek keaslian NIB (otomatis saat kirim PDF + mode verifikasi manual)
 # ---------------------------------------------------------------------------
+AUTO_VERIFY_BEFORE_CONVERT = True  # PDF dicek dulu, baru dikonversi bila lolos
 VERIFY_MODE_TTL = 10 * 60        # jendela "kirim PDF untuk dicek"
 VERIFY_JOB_TTL = 15 * 60         # masa simpan PDF hasil verifikasi
 OSS_CHECK_URL = "https://oss.go.id/id/pencarian-nib"
+BATCH_SUMMARY_DELAY = 2.0        # jeda diam sebelum ringkasan batch dikirim
+BATCH_TTL_SECONDS = 15 * 60      # ringkasan yang tak sempat terkirim dibuang
 
 # ---------------------------------------------------------------------------
 # Konversi PDF
